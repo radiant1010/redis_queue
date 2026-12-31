@@ -1,0 +1,86 @@
+{
+  "properties": [
+    {
+      "name": "queue.consumer.enabled",
+      "type": "java.lang.Boolean",
+      "description": "Enable automatic startup of queue consumer workers.",
+      "defaultValue": true
+    },
+    {
+      "name": "queue.shutdown.grace-period",
+      "type": "java.time.Duration",
+      "description": "Time to wait for in-flight jobs to complete before interrupting workers.",
+      "defaultValue": "45s"
+    },
+    {
+      "name": "queue.shutdown.interrupt-wait",
+      "type": "java.time.Duration",
+      "description": "Time to wait for workers to exit after interruption during shutdown.",
+      "defaultValue": "5s"
+    },
+    {
+      "name": "queue.ops.token",
+      "type": "java.lang.String",
+      "description": "Bearer token required to access the operations HTTP API."
+    },
+    {
+      "name": "queue.alert.webhook-url",
+      "type": "java.lang.String",
+      "description": "HTTP or HTTPS webhook URL for queue monitoring alerts (database profile only)."
+    },
+    {
+      "name": "queue.maintenance.enabled",
+      "type": "java.lang.Boolean",
+      "description": "Enable periodic queue monitoring and retention cleanup.",
+      "defaultValue": true
+    },
+    {
+      "name": "queue.maintenance.interval-ms",
+      "type": "java.lang.Long",
+      "description": "Interval in milliseconds between queue maintenance ticks.",
+      "defaultValue": 15000
+    },
+    {
+      "name": "queue.mock.retry-delay-ms",
+      "type": "java.lang.Long",
+      "description": "Delay in milliseconds between mock client retry attempts.",
+      "defaultValue": 100
+    },
+    {
+      "name": "queue.policy.dlq-retention",
+      "type": "java.time.Duration",
+      "description": "Retention duration for failed job payloads in DLQ.",
+      "defaultValue": "30d"
+    },
+    {
+      "name": "queue.policy.metadata-retention",
+      "type": "java.time.Duration",
+      "description": "Retention duration for job execution metadata in Redis.",
+      "defaultValue": "90d"
+    },
+    {
+      "name": "queue.policy.expiry-warning",
+      "type": "java.time.Duration",
+      "description": "Lead time before DLQ payload expiration to emit warning alerts.",
+      "defaultValue": "1d"
+    },
+    {
+      "name": "queue.policy.max-attempts",
+      "type": "java.lang.Integer",
+      "description": "Maximum total attempts allowed per job including manual retries.",
+      "defaultValue": 3
+    },
+    {
+      "name": "queue.policy.stuck-threshold",
+      "type": "java.time.Duration",
+      "description": "Maximum queue age before a job is flagged as overdue.",
+      "defaultValue": "5m"
+    },
+    {
+      "name": "queue.policy.alert-cooldown",
+      "type": "java.time.Duration",
+      "description": "Minimum interval between duplicate webhook alerts for the same key.",
+      "defaultValue": "5m"
+    }
+  ]
+}

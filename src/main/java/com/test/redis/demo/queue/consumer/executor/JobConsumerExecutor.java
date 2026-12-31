@@ -64,12 +64,12 @@ public class JobConsumerExecutor implements SmartLifecycle {
                 new Thread(task, "job-consumer-" + index.incrementAndGet()));
         stopCompletion = null;
         try {
-            consumers.forEach(JobConsumer::start);
+            consumers.forEach(consumer -> consumer.start());
             running = true;
             consumers.forEach(consumer -> executor.execute(consumer::consume));
         } catch (RuntimeException e) {
             running = false;
-            consumers.forEach(JobConsumer::abort);
+            consumers.forEach(consumer -> consumer.abort());
             executor.shutdownNow();
             throw e;
         }
@@ -86,7 +86,7 @@ public class JobConsumerExecutor implements SmartLifecycle {
             stopCompletion.thenRun(callback);
             return;
         }
-        consumers.forEach(JobConsumer::stop);
+        consumers.forEach(consumer -> consumer.stop());
         ExecutorService stoppingExecutor = executor;
         stoppingExecutor.shutdown();
         CompletableFuture<Void> completion = new CompletableFuture<>();
@@ -102,7 +102,7 @@ public class JobConsumerExecutor implements SmartLifecycle {
             if (!stoppingExecutor.awaitTermination(gracePeriod.toMillis(), TimeUnit.MILLISECONDS)) {
                 log.warn("Consumer grace period elapsed; cancelling work before Redis shutdown");
                 // Fence late acknowledgements even when a custom handler swallows interruption.
-                consumers.forEach(JobConsumer::abort);
+                consumers.forEach(consumer -> consumer.abort());
                 stoppingExecutor.shutdownNow();
                 if (!stoppingExecutor.awaitTermination(interruptWait.toMillis(), TimeUnit.MILLISECONDS)) {
                     log.error("Consumer ignored cancellation; Processing jobs remain for recovery. "
@@ -114,7 +114,7 @@ public class JobConsumerExecutor implements SmartLifecycle {
             completion.complete(null);
             log.info("All job consumers stopped");
         } catch (InterruptedException e) {
-            consumers.forEach(JobConsumer::abort);
+            consumers.forEach(consumer -> consumer.abort());
             stoppingExecutor.shutdownNow();
             Thread.currentThread().interrupt();
         }
@@ -128,7 +128,7 @@ public class JobConsumerExecutor implements SmartLifecycle {
         running = false;
         if (executor != null && !executor.isTerminated()) {
             log.warn("Destroying unfinished consumer executor; requesting cancellation");
-            consumers.forEach(JobConsumer::abort);
+            consumers.forEach(consumer -> consumer.abort());
             executor.shutdownNow();
         }
     }

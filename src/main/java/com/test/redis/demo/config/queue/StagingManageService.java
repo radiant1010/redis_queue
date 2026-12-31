@@ -1,8 +1,8 @@
 package com.test.redis.demo.config.queue;
 
-import com.fasterxml.jackson.core.JsonProcessingException;
-import com.fasterxml.jackson.core.type.TypeReference;
-import com.fasterxml.jackson.databind.ObjectMapper;
+import tools.jackson.core.JacksonException;
+import tools.jackson.core.type.TypeReference;
+import tools.jackson.databind.ObjectMapper;
 import com.test.redis.demo.queue.key.JobType;
 import com.test.redis.demo.queue.key.QueueType;
 import com.test.redis.demo.queue.payload.JobPayload;
@@ -40,7 +40,7 @@ public class StagingManageService<T> {
         }
         try {
             return objectMapper.readValue(json, listTypeReference);
-        } catch (JsonProcessingException e) {
+        } catch (JacksonException e) {
             throw new IllegalStateException("Invalid staging data for " + jobId, e);
         }
     }

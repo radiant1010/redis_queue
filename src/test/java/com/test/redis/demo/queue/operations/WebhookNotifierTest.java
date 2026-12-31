@@ -1,6 +1,6 @@
 package com.test.redis.demo.queue.operations;
 
-import com.fasterxml.jackson.databind.ObjectMapper;
+import tools.jackson.databind.json.JsonMapper;
 import com.sun.net.httpserver.HttpServer;
 import org.junit.jupiter.api.AfterEach;
 import org.junit.jupiter.api.BeforeEach;
@@ -29,7 +29,7 @@ class WebhookNotifierTest {
         });
         server.start();
         notifier = new WebhookNotifier("http://127.0.0.1:" + server.getAddress().getPort() + "/hook",
-                new ObjectMapper(), policy);
+                JsonMapper.builder().build(), policy);
     }
 
     @AfterEach
@@ -40,7 +40,7 @@ class WebhookNotifierTest {
         assertThat(notifier.send("failure", "DLQ failures: 2", 1000)).isTrue();
         assertThat(notifier.send("failure", "DLQ failures: 2", 1001)).isFalse();
         assertThat(bodies).hasSize(1);
-        assertThat(new ObjectMapper().readTree(bodies.get(0)).get("text").asText()).isEqualTo("DLQ failures: 2");
+        assertThat(JsonMapper.builder().build().readTree(bodies.get(0)).get("text").asString()).isEqualTo("DLQ failures: 2");
         assertThat(notifier.send("failure", "Still failed", 1000 + policy.getAlertCooldown().toMillis())).isTrue();
         notifier.clear("failure");
         assertThat(notifier.send("failure", "New incident", 1001 + policy.getAlertCooldown().toMillis())).isTrue();
@@ -60,7 +60,7 @@ class WebhookNotifierTest {
 
     @Test
     void unconfiguredWebhookUsesLogWithoutNetworkTraffic() {
-        WebhookNotifier disabled = new WebhookNotifier("", new ObjectMapper(), policy);
+        WebhookNotifier disabled = new WebhookNotifier("", JsonMapper.builder().build(), policy);
         assertThat(disabled.enabled()).isFalse();
         assertThat(disabled.send("failure", "test", 1000)).isTrue();
         assertThat(bodies).isEmpty();

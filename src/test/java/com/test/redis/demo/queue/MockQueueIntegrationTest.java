@@ -4,8 +4,6 @@ import com.test.redis.demo.DemoApplication;
 import com.test.redis.demo.queue.key.QueueType;
 import com.test.redis.demo.queue.provider.QueueProvider;
 import com.test.redis.demo.queue.operations.WebhookNotifier;
-import com.test.redis.demo.user.dto.UserDTO;
-import com.test.redis.demo.user.service.UserService;
 import org.junit.jupiter.api.Test;
 import org.junit.jupiter.api.extension.ExtendWith;
 import org.springframework.boot.builder.SpringApplicationBuilder;
@@ -15,7 +13,6 @@ import org.testcontainers.containers.GenericContainer;
 import org.testcontainers.junit.jupiter.Container;
 import org.testcontainers.junit.jupiter.Testcontainers;
 import java.time.Duration;
-import java.util.List;
 import static org.assertj.core.api.Assertions.assertThat;
 import static org.awaitility.Awaitility.await;
 
@@ -23,7 +20,7 @@ import static org.awaitility.Awaitility.await;
 @ExtendWith(OutputCaptureExtension.class)
 class MockQueueIntegrationTest {
     @Container
-    static final GenericContainer<?> REDIS = new GenericContainer<>("redis:6.2.20-alpine").withExposedPorts(6379);
+    static final GenericContainer<?> REDIS = RedisTestSupport.newRedisContainer();
 
     @Test
     void defaultDemoUsesOnlyMockCallsAndFinalFailureMailLog(CapturedOutput output) {
