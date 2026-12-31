@@ -1,56 +1,126 @@
-# Redis 기반 순차 작업 큐
+# Redis 순차 작업 큐
 
-**앞 작업이 끝나야 다음 작업을 실행하는** Spring Boot 비동기 작업 큐입니다.
-Redis List와 큐별 Consumer 하나로 처리 순서를 유지하며, 업무 로직은 Handler로 분리합니다.
+[![Java CI](https://github.com/radiant1010/redis_queue/actions/workflows/ci.yml/badge.svg)](https://github.com/radiant1010/redis_queue/actions/workflows/ci.yml)
 
-Java 17 · Spring Boot 3.5.4 · Spring Data Redis · Docker · JUnit 5 · Testcontainers
+**앞 작업이 끝나야 다음 작업을 실행하는** 비동기 작업 큐입니다. 서버가 강제 종료되거나 Redis가 끊기거나 배포로 인스턴스가 겹쳐도 작업을 잃지 않고 순서대로 이어서 처리하는 데 초점을 맞췄습니다.
+
+Java 25 · Spring Boot 4.2.1 · Redis 6.2 (Lua) · Testcontainers · Micrometer/Prometheus
+
+![운영 대시보드: 큐 상태, DLQ 실패 사유와 재처리 버튼, 최근 작업](docs/dashboard.jpg)
+
+| 검증한 것 | 결과 |
+|---|---|
+| 1,000건 처리 중 앱 프로세스를 3회 강제 종료 | 유실 0건, 중복 저장 0건 |
+| Redis 연결이 끊겼다가 복구 | 재시작 없이 스스로 재개 |
+| 배포처럼 인스턴스 2대가 겹침 | 한쪽만 처리, 작업 순서 유지 |
+| 대기 10,000건 순차 처리 | 50.5초(초당 198건), 등록 API p95 1.9ms |
+
+## 배경
+
+실무에서 동기 API의 504 타임아웃과 DB 락 경합을 겪었습니다. 요청은 바로 접수하고 실제 처리는 한 건씩 순서대로 하는 작업 큐로 해결했고, 그 패턴을 운영 관점에서 다시 설계한 프로젝트입니다.
+
+## 왜 Redis List인가
+
+| 선택지 | 장점 | 이 문제에서 고르지 않은 이유 |
+|---|---|---|
+| **Redis List + Lua** (선택) | 이미 쓰는 Redis로 충분하고, 상태 변경을 한 번에 원자적으로 처리 | - |
+| Redis Streams | Consumer Group, 미확인 메시지 추적 | 그룹에 Consumer를 늘리면 순서가 보장되지 않아 결국 Consumer를 하나로 묶어야 함 |
+| RabbitMQ | 재시도, DLQ, 확인 응답 내장 | 순차 큐 하나를 위해 브로커를 새로 운영해야 함 |
+| Kafka | 파티션 키 단위 순서 보장과 수평 확장 | 처리량이 병목이 아니고, 운영 비용이 가장 큼 |
 
 ## 처리 흐름
 
 ```mermaid
 flowchart LR
     A[작업 등록] --> B[Pending]
-    B --> C[Processing]
-    C --> D[Handler 호출 · 재시도]
-    D -->|성공| E[완료 · 원문 정리]
-    D -->|최종 실패| F[실패 알림 · DLQ]
+    B -->|락을 가진 인스턴스만| C[Processing]
+    C --> D[Handler]
+    D -->|성공| E[완료 · 원문 삭제]
+    D -->|최종 실패| F[DLQ]
     F -->|수동 재처리| B
-    C -.->|앱 재시작 시 미완료 작업 복구| B
+    C -.->|강제 종료 · 연결 끊김| B
 ```
 
-- **순차 처리**: 호출 재시도가 끝날 때까지 같은 큐의 다음 작업은 대기합니다.
-- **장애 대응**: 미완료 작업을 추적하고, 재시작 시 복구합니다. 최종 실패는 DLQ에 보관합니다.
-- **종료 처리**: 진행 중 작업의 완료를 기다리고, 제한 시간 이후 취소된 작업은 복구 대상으로 남깁니다.
-- **운영 기능**: DLQ 조회·수동 재처리, 큐 상태 점검, 보존 기간에 따른 정리를 제공합니다.
+## 핵심 설계
+
+### 1. 상태 변경은 Lua 한 번으로, 검증은 쓰기 전에
+
+작업 하나가 바뀔 때 목록, 메타데이터, 원문, 만료 예약, 집계가 함께 바뀝니다. 나눠서 호출하면 중간에 죽었을 때 상태가 어긋나므로 [workflow.lua](src/main/resources/queue/workflow.lua) 한 번의 실행으로 처리합니다.
+
+Redis는 Lua가 중간에 실패해도 되돌리지 않습니다. 그래서 키 타입, 현재 상태, 큐에 작업이 있는지, 이후 쓰기에 필요한 필드까지 먼저 확인하고, 어긋나면 아무것도 쓰지 않고 중단합니다.
+
+### 2. 인스턴스가 겹쳐도 한 곳에서만 처리
+
+롤링 배포 중에는 서버를 한 대만 써도 잠시 두 대가 뜹니다. [QueueJobConsumer](src/main/java/com/test/redis/demo/queue/consumer/QueueJobConsumer.java)는 Redis 임대 락을 가진 인스턴스에서만 작업을 가져오고, 나머지는 `STANDBY`로 기다립니다.
+
+락만으로는 오래 멈췄다가 깨어난 인스턴스를 막을 수 없습니다. 그래서 완료 처리를 하는 Lua 안에서 락 소유자를 다시 확인하고, 락을 잃은 인스턴스의 요청은 거부합니다.
+
+### 3. Redis보다 먼저 멈추는 종료 순서
+
+처리 중에 Redis 연결이 먼저 닫히면 완료 기록이 누락됩니다([이슈 #1](https://github.com/radiant1010/redis_queue/issues/1)). [JobConsumerExecutor](src/main/java/com/test/redis/demo/queue/consumer/executor/JobConsumerExecutor.java)는 Spring 종료 단계 중 가장 먼저 멈춥니다. 작업 완료를 45초, 취소 후 정리를 5초 기다리며, 합이 Spring 제한 시간 60초보다 짧지 않으면 앱이 시작되지 않습니다.
+
+취소를 무시하고 늦게 성공을 반환한 작업은 완료로 처리하지 않고 `Processing`에 남겨 복구합니다.
+
+### 4. 순서를 지키는 복구와 중복 저장 방지
+
+중단된 작업은 일반 등록과 반대쪽 끝에 넣어 대기 중인 작업보다 먼저 실행합니다. DB 커밋 직후, Redis 완료 처리 전에 죽으면 같은 작업이 다시 실행됩니다. [UserWriter](src/main/java/com/test/redis/demo/user/service/UserWriter.java)는 업무 데이터와 처리 이력(`processed_job`)을 한 트랜잭션으로 저장해, 다시 실행돼도 한 번만 반영합니다.
+
+### 5. 장애와 개인정보가 번지지 않게
+
+- 지표 점검과 Webhook 알림은 큐와 다른 스레드에서 실행해, 알림이 늦어도 작업은 계속됩니다.
+- 운영 토큰이 없으면 API를 열어 두지 않고 503으로 막으며, 토큰은 상수 시간으로 비교합니다.
+- API, 알림, 기본 로그에는 실패 코드만 남기고 사용자가 제출한 값은 남기지 않습니다.
+- DLQ 원문은 30일 보존합니다. 중복 재처리와 횟수 초과는 409로 거부합니다.
+
+## 직접 깨뜨려 보고 고친 문제
+
+기능 테스트가 모두 통과한 상태에서 프로세스를 강제 종료하고 인스턴스를 겹쳐 띄워 찾은 결함입니다. 모두 [재현 테스트](src/test/java/com/test/redis/demo/queue/QueueReliabilityIntegrationTest.java)로 남겼습니다.
+
+| 문제 | 원인 | 해결 |
+|---|---|---|
+| 1,000건 중 64건이 Redis에는 성공, DB에는 없음 | H2가 커밋을 늦게 디스크에 기록 | 커밋마다 즉시 기록(`WRITE_DELAY=0`) |
+| Redis가 17초 끊긴 뒤 큐가 영구 정지 | 연결 오류와 데이터 오류를 구분하지 않고 Consumer를 중지 | 연결 오류는 재시도하고, 데이터 오류만 중지 |
+| 배포 겹침 시 같은 작업을 동시에 실행하고 새 인스턴스가 정지 | 앱이 켜지자마자 실행 중인 작업까지 복구 | 임대 락과 Lua 소유자 확인 |
+
+## 테스트와 측정
+
+테스트는 63개이며, 그중 50개는 Testcontainers로 띄운 실제 Redis를 사용합니다.
+
+| 항목 | 1,000건 | 10,000건 |
+|---|---|---|
+| 등록 API 응답 p50 / p95 / p99 | 1.8 / 2.4 / 3.5 ms | 1.5 / 1.9 / 2.4 ms |
+| 작업 하나의 실행 p50 / p95 / p99 | 2 / 3 / 3 ms | 2 / 3 / 3 ms |
+| 쌓인 작업을 모두 처리하는 시간 | 5.2초 (초당 192건) | 50.5초 (초당 198건) |
+| 쌓인 작업이 차지하는 Redis 메모리 | 0.6 MB | 6.5 MB |
+
+작업을 모두 등록한 뒤 Consumer를 켜서 측정했습니다. 순차 큐에서 대기 시간은 앞에 쌓인 작업 수에 비례하므로(10,000번째 작업은 약 50초 대기) 실행 시간과 나눠 봅니다. Handler는 DB 저장만 하므로 실제 처리량은 연동 시스템의 응답 시간이 결정합니다.
+
+개선 전에는 초당 129건이었습니다. `BLMOVE` 같은 blocking 명령은 호출할 때마다 새 연결을 열어, 작업 수만큼 연결이 생기는 것이 원인이었습니다. 쌓인 작업은 `LMOVE`로 바로 가져오고 큐가 비었을 때만 기다리도록 바꿔 초당 198건이 됐습니다.
+
+<sub>Ryzen 7 9800X3D, 32GB, Windows 11. 앱, Docker Redis 6.2.20, 파일 H2를 한 PC에서 실행하고 클라이언트 하나로 차례대로 등록한 1회 측정값이며, 실행할 때마다 10% 이상 달라질 수 있습니다. `gradlew benchmark`로 다시 측정할 수 있습니다.</sub>
 
 ## 실행
 
-JDK 17과 실행 중인 Docker 엔진이 필요합니다.
-
-```sh
-docker compose up -d --wait
-```
+JDK 25와 실행 중인 Docker가 필요합니다.
 
 ```powershell
 # Windows
-.\gradlew.bat bootRun --args="--spring.profiles.active=demo"
+.\scripts\run-demo.bat
 ```
 
 ```sh
 # macOS / Linux
-bash ./gradlew bootRun --args='--spring.profiles.active=demo'
+./scripts/run-demo.sh
 ```
 
-Redis는 실제로 사용하며, 외부 업무 호출과 메일 발송은 **Mock 로그**로 확인합니다.
-데모는 즉시 성공, 재시도 후 성공, 최종 실패의 3개 작업을 등록합니다.
-실서비스 연동 시 `UserJobClient`와 `FailureNotification` 구현을 교체합니다.
+<http://127.0.0.1:8080>을 열고 토큰 `dev-token`을 입력하면 작업 등록부터 DLQ 재처리까지 해볼 수 있습니다. 기본 모드에서 Redis는 실제로 사용하고, 외부 호출과 메일은 로그로 대체합니다. DB 저장까지 보려면 `database`, 전체 테스트는 `test`를 인자로 넘깁니다.
 
-## 검증 및 적용 범위
+## 한계와 확장 방향
 
-`./gradlew.bat clean build` (Windows) 또는 `bash ./gradlew clean build`로 테스트합니다.
-Testcontainers의 실제 Redis를 사용해 순차 처리, 종료, 복구, 재시도 및 DLQ 정책을 검증합니다.
+- **순서는 실행 순서입니다.** 앞 작업이 최종 실패하면 DLQ로 보내고 다음 작업을 진행합니다. 상위 조직 등록이 성공해야만 하위 조직을 등록할 수 있는 경우처럼 앞 작업의 성공이 필수라면, 실패 시 큐를 멈추는 정책이 필요합니다.
+- **처리량은 인스턴스를 늘려도 그대로입니다.** 한 번에 하나만 처리하는 구조입니다. 확장하려면 순서가 필요한 단위(예: 조직 ID)로 큐를 나누고 큐마다 Consumer를 하나씩 둡니다. 규모가 더 커지면 같은 키를 Kafka 파티션 키로 옮길 수 있습니다.
+- **한 번만 반영되는 것은 DB 저장뿐입니다.** 외부 HTTP 호출이나 메일은 다시 실행될 수 있어, 받는 쪽에서 `jobId`로 중복을 막아야 합니다.
+- **Handler 실행 시간 제한이 없습니다.** 끝나지 않는 작업은 뒤의 작업을 막으므로 연동 호출에 제한 시간이 필요합니다.
+- standalone Redis 기준입니다. Redis 자체의 데이터 유실은 AOF 설정 범위 안에서만 보호됩니다.
 
-**단일 애플리케이션 인스턴스·standalone Redis 기준**입니다. 실패 작업을 DLQ로 옮긴 뒤 다음 작업은 계속 진행합니다.
-작업은 복구 시 재실행될 수 있으므로 실제 업무의 중복 반영 방지는 연동 서비스에서 처리해야 합니다.
-
-[상세 가이드](docs/operations.md)
+설정, 운영 API, 보존 정책, 장애별 동작은 [운영 가이드](docs/operations.md)에 정리했습니다.
