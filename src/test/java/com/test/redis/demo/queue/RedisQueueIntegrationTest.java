@@ -203,6 +203,7 @@ class RedisQueueIntegrationTest {
         String id;
         try (var first = databaseContext(url, false)) {
             id = first.getBean(UserService.class).submitJob(List.of(new UserDTO("crash@example.com", "Crash")));
+            first.getBean(QueueProvider.class).acquireLease(QUEUE);
             first.getBean(QueueProvider.class).dequeueAndMoveToProcessing(QUEUE.getPendingKey(), QUEUE.getProcessingKey(), Duration.ofSeconds(1)).orElseThrow();
             assertThat(first.getBean(UserAddHandler.class).process(id)).isTrue();
             // Simulate termination after DB commit, before the Redis SUCCESS transition.
@@ -221,6 +222,7 @@ class RedisQueueIntegrationTest {
     private org.springframework.context.ConfigurableApplicationContext databaseContext(String url, boolean enabled) {
         return new org.springframework.boot.builder.SpringApplicationBuilder(com.test.redis.demo.DemoApplication.class)
                 .run("--spring.profiles.active=database", "--spring.main.web-application-type=none", "--queue.maintenance.enabled=false",
+                        "--queue.policy.lease-ttl=1s",
                         "--queue.consumer.enabled=" + enabled, "--spring.datasource.url=" + url,
                         "--spring.data.redis.host=" + REDIS.getHost(),
                         "--spring.data.redis.port=" + REDIS.getMappedPort(6379));
@@ -722,6 +724,7 @@ class RedisQueueIntegrationTest {
     private JobPayload job(String id) { return new JobPayload(JobType.USER_ADD, id); }
 
     private JobPayload claim() {
+        assertThat(provider.acquireLease(QUEUE)).isTrue();
         return provider.dequeueAndMoveToProcessing(QUEUE.getPendingKey(), QUEUE.getProcessingKey(), Duration.ofSeconds(1)).orElseThrow();
     }
 

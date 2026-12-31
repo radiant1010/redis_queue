@@ -3,6 +3,9 @@ package com.test.redis.demo.queue.consumer;
 import java.time.Duration;
 import java.util.List;
 import java.util.Map;
+import java.util.concurrent.Executors;
+import java.util.concurrent.ScheduledExecutorService;
+import java.util.concurrent.TimeUnit;
 import java.util.function.Function;
 import java.util.stream.Collectors;
 
@@ -11,6 +14,7 @@ import com.test.redis.demo.queue.handler.JobProcessingException;
 import com.test.redis.demo.queue.key.JobType;
 import com.test.redis.demo.queue.key.QueueType;
 import com.test.redis.demo.queue.payload.JobPayload;
+import com.test.redis.demo.queue.provider.ClaimLostException;
 import com.test.redis.demo.queue.provider.QueueProvider;
 
 import io.lettuce.core.RedisCommandExecutionException;
@@ -61,7 +65,7 @@ public class QueueJobConsumer implements JobConsumer {
     public void start() {
         this.aborted = false;
         this.running = true;
-        state = "STARTING"; // The consumer thread connects to Redis and recovers interrupted work.
+        state = "STARTING"; // The consumer thread takes the lease and recovers interrupted work.
     }
 
     @Override
@@ -79,20 +83,34 @@ public class QueueJobConsumer implements JobConsumer {
     @Override
     public void consume() {
         log.info("[{}]가 [{}] queue 감시를 시작합니다.", consumerName, pendingKey);
-        while (running && !Thread.currentThread().isInterrupted()) consumeNext();
+        ScheduledExecutorService renewer = Executors.newSingleThreadScheduledExecutor(
+                Thread.ofPlatform().daemon().name(consumerName + "-lease").factory());
+        long interval = queueProvider.leaseRenewalMillis();
+        renewer.scheduleWithFixedDelay(this::renewLease, interval, interval, TimeUnit.MILLISECONDS);
+        try {
+            while (running && !Thread.currentThread().isInterrupted()) consumeNext();
+        } finally {
+            renewer.shutdownNow();
+            releaseLease();
+        }
         if (!"FAILED".equals(state)) state = "STOPPED";
         log.info("[{}]가 [{}] queue 감시를 종료합니다.", consumerName, pendingKey);
     }
 
     private void consumeNext() {
         try {
-            // On startup and after a reconnect, anything left in Processing was interrupted.
-            if (!"RUNNING".equals(state)) {
-                queueProvider.recover(queueType);
-                changeState("RUNNING");
+            if (!queueProvider.acquireLease(queueType)) {
+                changeState("STANDBY");
+                pause();
+                return;
             }
+            // This thread has no work in progress here, so anything in Processing was interrupted.
+            queueProvider.recover(queueType);
+            changeState("RUNNING");
             queueProvider.dequeueAndMoveToProcessing(pendingKey, processingKey, Duration.ofSeconds(5))
                     .ifPresent(this::dispatch);
+        } catch (ClaimLostException e) {
+            log.warn("[{}] 작업 소유권이 바뀌어 완료 처리하지 않았습니다. 락을 다시 확인합니다.", consumerName);
         } catch (Exception e) {
             if (running && !Thread.currentThread().isInterrupted() && isRedisUnavailable(e)) {
                 changeState("RECONNECTING");
@@ -131,6 +149,23 @@ public class QueueJobConsumer implements JobConsumer {
             Thread.sleep(1000);
         } catch (InterruptedException e) {
             Thread.currentThread().interrupt();
+        }
+    }
+
+    private void renewLease() {
+        try {
+            queueProvider.renewLease(queueType); // No effect unless this instance holds the lease.
+        } catch (Exception e) {
+            log.warn("[{}] 락 갱신 실패: {}", consumerName, e.toString());
+        }
+    }
+
+    private void releaseLease() {
+        try {
+            queueProvider.releaseLease(queueType);
+        } catch (Exception e) {
+            // Interrupted or disconnected: the lease expires on its own.
+            log.warn("[{}] 락을 반납하지 못했습니다. TTL 이후 자동 만료됩니다: {}", consumerName, e.toString());
         }
     }
 

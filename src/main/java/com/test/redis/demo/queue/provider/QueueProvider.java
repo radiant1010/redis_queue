@@ -10,6 +10,7 @@ import lombok.RequiredArgsConstructor;
 import org.springframework.core.io.ClassPathResource;
 import org.springframework.data.redis.core.StringRedisTemplate;
 import org.springframework.data.redis.core.script.DefaultRedisScript;
+import org.springframework.data.redis.core.script.RedisScript;
 import org.springframework.stereotype.Service;
 import java.time.Duration;
 import java.util.*;
@@ -27,12 +28,33 @@ public class QueueProvider {
         script.setResultType(Long.class);
         return script;
     }
+    // PEXPIRE with 0 deletes the key, so the same script renews and releases.
+    private static final RedisScript<Long> EXPIRE_OWN_LEASE = RedisScript.of(
+            "if redis.call('GET', KEYS[1]) == ARGV[1] then return redis.call('PEXPIRE', KEYS[1], ARGV[2]) end return 0", Long.class);
+    private final String owner = UUID.randomUUID().toString();
     private final StringRedisTemplate redisTemplate;
     private final ObjectMapper objectMapper;
     private final QueuePolicy policy;
 
     public static String metadataKey(String id) { return "queue:job:" + id; }
     public static String dataKey(QueueType queue, String id) { return queue.getStagingKey() + ":" + id; }
+
+    /** Only one application instance consumes a queue at a time. Returns false while another one holds the lease. */
+    public boolean acquireLease(QueueType queue) {
+        return renewLease(queue) || Boolean.TRUE.equals(
+                redisTemplate.opsForValue().setIfAbsent(queue.getLeaseKey(), owner, policy.getLeaseTtl()));
+    }
+
+    public boolean renewLease(QueueType queue) { return expireLease(queue, policy.getLeaseTtl()); }
+
+    public long leaseRenewalMillis() { return policy.getLeaseTtl().toMillis() / 3; }
+
+    public void releaseLease(QueueType queue) { expireLease(queue, Duration.ZERO); }
+
+    private boolean expireLease(QueueType queue, Duration ttl) {
+        return Long.valueOf(1).equals(redisTemplate.execute(EXPIRE_OWN_LEASE, List.of(queue.getLeaseKey()),
+                owner, Long.toString(ttl.toMillis())));
+    }
 
     public void stageAndEnqueue(String stagingKey, String pendingKey, JobPayload job, Object data) {
         QueueType queue = job.jobType().getQueueType();
@@ -58,12 +80,12 @@ public class QueueProvider {
         if (!queue.getPendingKey().equals(pendingKey) || !queue.getProcessingKey().equals(processingKey)) {
             throw new IllegalStateException("Payload belongs to another queue");
         }
-        requireSuccess(transition("START", job, "", "", System.currentTimeMillis()));
+        requireClaim(transition("START", job, "", "", System.currentTimeMillis()));
         return Optional.of(job);
     }
 
     public void removeProcessingQueue(String processingKey, JobPayload job) {
-        requireSuccess(transition("SUCCESS", job, "", "", System.currentTimeMillis()));
+        requireClaim(transition("SUCCESS", job, "", "", System.currentTimeMillis()));
     }
 
     public void moveToDlq(String processingKey, String dlqKey, JobPayload job) {
@@ -71,7 +93,7 @@ public class QueueProvider {
     }
 
     public void fail(JobPayload job, String reason) {
-        requireSuccess(transition("FAIL", job, "", reason, System.currentTimeMillis()));
+        requireClaim(transition("FAIL", job, "", reason, System.currentTimeMillis()));
     }
 
     public void recover(QueueType queue) {
@@ -144,13 +166,20 @@ public class QueueProvider {
     private Long transition(String operation, JobPayload job, String data, String reason, long now) {
         QueueType q = job.jobType().getQueueType();
         return redisTemplate.execute(WORKFLOW, List.of(dataKey(q, job.jobId()), metadataKey(job.jobId()),
-                q.getPendingKey(), q.getProcessingKey(), q.getDlqKey(), INDEX, RETENTION, COUNTERS),
+                q.getPendingKey(), q.getProcessingKey(), q.getDlqKey(), INDEX, RETENTION, COUNTERS, q.getLeaseKey()),
                 operation, toJson(job), Long.toString(now), data, reason,
                 Long.toString(policy.getDlqRetention().toMillis()),
-                Long.toString(policy.getMetadataRetention().toMillis()), Integer.toString(policy.getMaxAttempts()));
+                Long.toString(policy.getMetadataRetention().toMillis()), Integer.toString(policy.getMaxAttempts()), owner);
+    }
+
+    // The consumer reacts to a lost claim by checking the lease and Processing again, not by stopping.
+    private void requireClaim(Long result) {
+        if (result != null && result == -1) throw new ClaimLostException();
+        requireSuccess(result);
     }
 
     private void requireSuccess(Long result) {
+        if (result != null && result == -5) throw new ClaimLostException();
         if (result == null || result != 1) throw new IllegalStateException(switch (result == null ? 0 : result.intValue()) {
             case -2 -> "Job data retention deadline has passed";
             case -3 -> "Maximum attempts reached";

@@ -40,10 +40,11 @@ import java.util.function.Function;
 import static org.assertj.core.api.Assertions.assertThat;
 import static org.awaitility.Awaitility.await;
 
-/** Failure scenarios that need a killed process or an unreachable Redis. */
+/** Failure scenarios that need a killed process, an unreachable Redis or two application instances. */
 @Testcontainers
 class QueueReliabilityIntegrationTest {
     private static final QueueType QUEUE = QueueType.USER;
+    private static final String LEASE_KEY = "queue:lease:user-jobs";
     private static final Duration WAIT = Duration.ofSeconds(20);
 
     @Container
@@ -125,6 +126,77 @@ class QueueReliabilityIntegrationTest {
     }
 
     @Test
+    void newInstanceWaitsUntilTheOldInstanceHasStopped() throws Exception {
+        CountDownLatch entered = new CountDownLatch(1);
+        CountDownLatch release = new CountDownLatch(1);
+        List<String> events = new CopyOnWriteArrayList<>();
+        Instance oldApp = new Instance().start(id -> {
+            events.add("old:" + id);
+            entered.countDown();
+            return awaitLatch(release);
+        });
+        enqueue("running", "next");
+        assertThat(entered.await(10, TimeUnit.SECONDS)).isTrue();
+
+        Instance newApp = new Instance().start(id -> events.add("new:" + id));
+        Thread.sleep(2000); // The lease TTL in this test is 1 second, so it must have been renewed.
+        assertThat(events).containsExactly("old:running");
+        assertThat(newApp.consumer.getState()).isEqualTo("STANDBY");
+
+        CountDownLatch stopped = new CountDownLatch(1);
+        oldApp.executor.stop(stopped::countDown);
+        release.countDown();
+        assertThat(stopped.await(10, TimeUnit.SECONDS)).isTrue();
+        await().atMost(WAIT).untilAsserted(() -> assertThat(status("next")).isEqualTo("SUCCEEDED"));
+        assertThat(events).containsExactly("old:running", "new:next");
+        assertThat(status("running")).isEqualTo("SUCCEEDED");
+        assertThat(newApp.consumer.getState()).isEqualTo("RUNNING");
+    }
+
+    @Test
+    void staleInstanceCannotAcknowledgeAfterItsLeaseMovedOn() throws Exception {
+        CountDownLatch oldEntered = new CountDownLatch(1);
+        CountDownLatch oldRelease = new CountDownLatch(1);
+        CountDownLatch newEntered = new CountDownLatch(1);
+        CountDownLatch newRelease = new CountDownLatch(1);
+        Instance oldApp = new Instance().start(id -> { oldEntered.countDown(); return awaitLatch(oldRelease); });
+        enqueue("job");
+        assertThat(oldEntered.await(10, TimeUnit.SECONDS)).isTrue();
+        // Same effect as an instance that was frozen for longer than the lease TTL.
+        observer.redis.opsForValue().set(LEASE_KEY, "someone-else", Duration.ofMillis(500));
+        Instance newApp = new Instance().start(id -> { newEntered.countDown(); return awaitLatch(newRelease); });
+        assertThat(newEntered.await(10, TimeUnit.SECONDS)).isTrue();
+
+        oldRelease.countDown();
+        await().atMost(WAIT).untilAsserted(() -> assertThat(oldApp.consumer.getState()).isEqualTo("STANDBY"));
+        assertThat(status("job")).isEqualTo("PROCESSING");
+
+        newRelease.countDown();
+        await().atMost(WAIT).untilAsserted(() -> assertThat(status("job")).isEqualTo("SUCCEEDED"));
+        assertThat(newApp.consumer.getState()).isEqualTo("RUNNING");
+        assertThat(observer.provider.counters()).containsEntry("succeeded", "1");
+    }
+
+    @Test
+    void jobStrandedInProcessingIsRecoveredWithoutRestart() throws Exception {
+        CountDownLatch entered = new CountDownLatch(1);
+        CountDownLatch release = new CountDownLatch(1);
+        List<String> handled = new CopyOnWriteArrayList<>();
+        new Instance().start(id -> {
+            handled.add(id);
+            entered.countDown();
+            return awaitLatch(release);
+        });
+        enqueue("running", "stranded");
+        assertThat(entered.await(10, TimeUnit.SECONDS)).isTrue();
+        // Redis moved the job but the reply was lost with the connection.
+        observer.redis.opsForList().rightPopAndLeftPush(QUEUE.getPendingKey(), QUEUE.getProcessingKey());
+        release.countDown();
+        await().atMost(WAIT).untilAsserted(() -> assertThat(status("stranded")).isEqualTo("SUCCEEDED"));
+        assertThat(handled).containsExactly("running", "stranded");
+    }
+
+    @Test
     void corruptedProcessingEntryStopsTheConsumerButNotTheApplication() {
         observer.redis.opsForList().leftPush(QUEUE.getProcessingKey(), "not-json");
         Instance app = new Instance().start(id -> true);
@@ -151,7 +223,8 @@ class QueueReliabilityIntegrationTest {
     private Process startApplication(Path directory) throws Exception {
         ProcessBuilder builder = new ProcessBuilder(Path.of(System.getProperty("java.home"), "bin", "java").toString(),
                 DemoApplication.class.getName(), "--spring.profiles.active=database",
-                "--spring.main.web-application-type=none", "--queue.maintenance.enabled=false");
+                "--spring.main.web-application-type=none", "--queue.maintenance.enabled=false",
+                "--queue.policy.lease-ttl=1s");
         builder.environment().remove("QUEUE_DB_URL");
         builder.environment().put("CLASSPATH", System.getProperty("java.class.path"));
         builder.environment().put("REDIS_HOST", REDIS.getHost());
@@ -171,7 +244,7 @@ class QueueReliabilityIntegrationTest {
         }
     }
 
-    /** One application instance: its own Redis connections and consumer thread. */
+    /** One application instance: its own Redis connections, lease owner and consumer thread. */
     private class Instance {
         final LettuceConnectionFactory factory = new LettuceConnectionFactory(
                 new RedisStandaloneConfiguration(REDIS.getHost(), REDIS.getMappedPort(6379)),
@@ -185,7 +258,9 @@ class QueueReliabilityIntegrationTest {
             factory.afterPropertiesSet();
             factory.start();
             redis = new StringRedisTemplate(factory);
-            provider = new QueueProvider(redis, JsonMapper.builder().build(), new QueuePolicy());
+            QueuePolicy policy = new QueuePolicy();
+            policy.setLeaseTtl(Duration.ofSeconds(1));
+            provider = new QueueProvider(redis, JsonMapper.builder().build(), policy);
             instances.add(this);
         }
 
