@@ -6,12 +6,15 @@ import org.springframework.beans.factory.annotation.Value;
 import org.springframework.context.annotation.Profile;
 import org.springframework.stereotype.Component;
 import java.util.List;
+import java.util.Set;
+import java.util.concurrent.ConcurrentHashMap;
 
 @Component
 @Profile("!database")
 @Slf4j
 public class MockUserJobClient implements UserJobClient {
     private final long retryDelayMillis;
+    private final Set<String> failedOnce = ConcurrentHashMap.newKeySet();
 
     public MockUserJobClient(@Value("${queue.mock.retry-delay-ms:100}") long retryDelayMillis) {
         if (retryDelayMillis < 0) throw new IllegalArgumentException("Negative retry delay");
@@ -24,7 +27,8 @@ public class MockUserJobClient implements UserJobClient {
         // Reserved fixture addresses control only the local mock. No HTTP requests are sent.
         String email = users.get(0).email();
         int failures = "retry@example.invalid".equals(email) ? 2
-                : "fail@example.invalid".equals(email) ? 3 : 0;
+                : "fail@example.invalid".equals(email) ? 3
+                : "recover@example.invalid".equals(email) && failedOnce.add(jobId) ? 3 : 0;
         for (int attempt = 1; attempt <= 3; attempt++) {
             if (Thread.currentThread().isInterrupted()) throw new IllegalStateException("CLIENT_INTERRUPTED");
             log.info("[MOCK CALL] jobId={}, attempt={}/3", jobId, attempt);

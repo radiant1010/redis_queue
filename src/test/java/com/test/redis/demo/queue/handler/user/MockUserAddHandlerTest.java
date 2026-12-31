@@ -17,7 +17,8 @@ class MockUserAddHandlerTest {
         when(staging.getStagedData("job")).thenReturn(List.of(new UserDTO("fail@example.invalid", "Fixture")));
         doThrow(new IllegalStateException("exhausted")).when(client).execute(eq("job"), anyList());
         doThrow(new IllegalStateException("mail down")).when(notification).notifyFailure(anyString(), anyString());
-        assertThat(new MockUserAddHandler(staging, client, notification).process("job")).isFalse();
+        assertThatThrownBy(() -> new MockUserAddHandler(staging, client, notification).process("job"))
+                .hasMessage("CLIENT_CALL_FAILED"); // This code becomes the failure reason shown in the DLQ.
         verify(notification, times(1)).notifyFailure(eq("job"), anyString());
     }
 
@@ -38,5 +39,14 @@ class MockUserAddHandlerTest {
         } finally {
             Thread.interrupted();
         }
+    }
+
+    @Test
+    void recoverFixtureFailsOnceAndSucceedsWhenTheSameJobIsRetried() {
+        MockUserJobClient client = new MockUserJobClient(0);
+        List<UserDTO> users = List.of(new UserDTO("recover@example.invalid", "Fixture"));
+        assertThatThrownBy(() -> client.execute("job", users)).hasMessage("MOCK_RETRIES_EXHAUSTED");
+        assertThatCode(() -> client.execute("job", users)).doesNotThrowAnyException();
+        assertThatThrownBy(() -> client.execute("other-job", users)).hasMessage("MOCK_RETRIES_EXHAUSTED");
     }
 }
