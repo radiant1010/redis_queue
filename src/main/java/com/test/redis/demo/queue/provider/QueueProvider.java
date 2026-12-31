@@ -1,7 +1,7 @@
 package com.test.redis.demo.queue.provider;
 
-import com.fasterxml.jackson.core.JsonProcessingException;
-import com.fasterxml.jackson.databind.ObjectMapper;
+import tools.jackson.core.JacksonException;
+import tools.jackson.databind.ObjectMapper;
 import com.test.redis.demo.queue.key.JobType;
 import com.test.redis.demo.queue.key.QueueType;
 import com.test.redis.demo.queue.operations.QueuePolicy;
@@ -164,13 +164,13 @@ public class QueueProvider {
             JobPayload job = objectMapper.readValue(json, JobPayload.class);
             if (job == null) throw new IllegalArgumentException("Null job payload");
             return job;
-        } catch (JsonProcessingException e) {
+        } catch (JacksonException e) {
             throw new IllegalStateException("Invalid job payload; original preserved in Redis", e);
         }
     }
 
     private String toJson(Object value) {
         try { return objectMapper.writeValueAsString(value); }
-        catch (JsonProcessingException e) { throw new IllegalArgumentException("Cannot serialize queue data", e); }
+        catch (JacksonException e) { throw new IllegalArgumentException("Cannot serialize queue data", e); }
     }
 }

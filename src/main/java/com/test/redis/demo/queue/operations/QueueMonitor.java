@@ -25,7 +25,7 @@ public class QueueMonitor {
         long now = System.currentTimeMillis();
         for (QueueType queue : QueueType.values()) {
             String state = consumers.stream().filter(c -> c.getQueueType() == queue)
-                    .map(QueueJobConsumer::getState).findFirst().orElse("NOT_REGISTERED");
+                    .map(c -> c.getState()).findFirst().orElse("NOT_REGISTERED");
             queues.add(Map.of("queue", queue.name(), "consumerState", state,
                     "pending", provider.getQueueSize(queue.getPendingKey()),
                     "processing", provider.getQueueSize(queue.getProcessingKey()),

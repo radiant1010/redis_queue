@@ -1,6 +1,6 @@
 package com.test.redis.demo.queue;
 
-import com.fasterxml.jackson.databind.ObjectMapper;
+import tools.jackson.databind.ObjectMapper;
 import com.test.redis.demo.config.queue.StagingManageService;
 import com.test.redis.demo.queue.consumer.QueueJobConsumer;
 import com.test.redis.demo.queue.consumer.executor.JobConsumerExecutor;
@@ -38,12 +38,11 @@ import static org.awaitility.Awaitility.await;
 @org.springframework.test.context.ActiveProfiles("database")
 @SpringBootTest(properties = {"queue.consumer.enabled=false", "queue.maintenance.enabled=false",
         "spring.datasource.url=jdbc:h2:mem:queue-test;DB_CLOSE_DELAY=-1", "queue.ops.token=test-secret"})
-@org.springframework.boot.test.autoconfigure.web.servlet.AutoConfigureMockMvc
+@org.springframework.boot.webmvc.test.autoconfigure.AutoConfigureMockMvc
 @DirtiesContext(classMode = DirtiesContext.ClassMode.AFTER_CLASS)
 class RedisQueueIntegrationTest {
     @Container
-    static final GenericContainer<?> REDIS = new GenericContainer<>("redis:6.2.20-alpine")
-            .withExposedPorts(6379);
+    static final GenericContainer<?> REDIS = RedisTestSupport.newRedisContainer();
 
     @DynamicPropertySource
     static void redisProperties(DynamicPropertyRegistry registry) {
@@ -320,7 +319,7 @@ class RedisQueueIntegrationTest {
                         .content("[{\"email\":\"private@example.com\",\"displayName\":\"Private\"}]"))
                 .andExpect(org.springframework.test.web.servlet.result.MockMvcResultMatchers.status().isAccepted())
                 .andReturn().getResponse().getContentAsString();
-        String id = mapper.readTree(body).get("jobId").asText();
+        String id = mapper.readTree(body).get("jobId").asString();
         provider.fail(claim(), "TRANSIENT_FAILURE");
         String dlq = mvc.perform(org.springframework.test.web.servlet.request.MockMvcRequestBuilders.get("/ops/dlq")
                         .header("Authorization", "Bearer test-secret"))

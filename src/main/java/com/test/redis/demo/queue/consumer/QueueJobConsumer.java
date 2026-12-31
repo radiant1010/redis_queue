@@ -1,18 +1,19 @@
 package com.test.redis.demo.queue.consumer;
 
+import java.time.Duration;
+import java.util.List;
+import java.util.Map;
+import java.util.function.Function;
+import java.util.stream.Collectors;
+
 import com.test.redis.demo.queue.handler.JobHandler;
 import com.test.redis.demo.queue.handler.JobProcessingException;
 import com.test.redis.demo.queue.key.JobType;
 import com.test.redis.demo.queue.key.QueueType;
 import com.test.redis.demo.queue.payload.JobPayload;
 import com.test.redis.demo.queue.provider.QueueProvider;
-import lombok.extern.slf4j.Slf4j;
 
-import java.time.Duration;
-import java.util.List;
-import java.util.Map;
-import java.util.function.Function;
-import java.util.stream.Collectors;
+import lombok.extern.slf4j.Slf4j;
 
 @Slf4j
 public class QueueJobConsumer implements JobConsumer {
@@ -36,7 +37,7 @@ public class QueueJobConsumer implements JobConsumer {
         this.queueProvider = queueProvider;
         this.queueType = queueType;
         this.handlerMap = handlers.stream()
-                .collect(Collectors.toMap(JobHandler::getJobType, Function.identity()));
+                .collect(Collectors.toMap(handler -> handler.getJobType(), Function.identity()));
 
         // 주입받은 queueType으로 모든 Key를 설정합니다.
         this.pendingKey = queueType.getPendingKey();

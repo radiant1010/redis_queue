@@ -1,5 +1,6 @@
 package com.test.redis.demo.queue.consumer;
 
+import com.test.redis.demo.queue.RedisTestSupport;
 import com.test.redis.demo.queue.consumer.executor.JobConsumerExecutor;
 import org.junit.jupiter.api.Test;
 import org.springframework.context.annotation.AnnotationConfigApplicationContext;
@@ -19,7 +20,7 @@ import static org.assertj.core.api.Assertions.assertThat;
 @Testcontainers
 class RedisShutdownIntegrationTest {
     @Container
-    static final GenericContainer<?> REDIS = new GenericContainer<>("redis:6.2.20-alpine").withExposedPorts(6379);
+    static final GenericContainer<?> REDIS = RedisTestSupport.newRedisContainer();
 
     @Test
     void deadlineInterruptsConsumerWhileRedisFactoryIsStillRunning() throws Exception {

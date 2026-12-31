@@ -20,6 +20,4 @@ public enum QueueType {
         this.processingKey = processingKey;
         this.dlqKey = dlqKey;
     }
-
-    // TODO : 실제 적용 시에는 사용될 key값만 남겨두고 접두사를 붙여 일괄적으로 관리 되도록 getter 구현
 }
