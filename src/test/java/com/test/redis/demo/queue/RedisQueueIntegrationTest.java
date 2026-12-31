@@ -522,6 +522,35 @@ class RedisQueueIntegrationTest {
     }
 
     @Test
+    void incompleteMetadataIsRejectedBeforeAnyWrite() {
+        String id = users.submitJob(List.of(new UserDTO("keep@example.com", "Keep")));
+        JobPayload job = claim();
+        redis.opsForHash().delete(QueueProvider.metadataKey(id), "attempts");
+        var before = provider.metadata(id);
+        assertThatThrownBy(() -> provider.removeProcessingQueue(QUEUE.getProcessingKey(), job)).isInstanceOf(RuntimeException.class);
+        assertThatThrownBy(() -> provider.fail(job, "FAILURE")).isInstanceOf(RuntimeException.class);
+        assertThatThrownBy(() -> provider.recover(QUEUE)).isInstanceOf(RuntimeException.class);
+        assertThat(provider.metadata(id)).isEqualTo(before);
+        assertThat(staging.getStagedData(id)).isNotNull();
+        assertThat(provider.getQueueSize(QUEUE.getProcessingKey())).isEqualTo(1);
+        assertThat(provider.getQueueSize(QUEUE.getDlqKey())).isZero();
+        assertThat(provider.getQueueSize(QUEUE.getPendingKey())).isZero();
+    }
+
+    @Test
+    void cleanupWithIncompleteMetadataKeepsTheFailedJob() {
+        String id = users.submitJob(List.of(new UserDTO("keep@example.com", "Keep")));
+        provider.fail(claim(), "FAILURE");
+        redis.opsForHash().delete(QueueProvider.metadataKey(id), "metadataExpiresAt");
+        var before = provider.metadata(id);
+        long afterRetention = System.currentTimeMillis() + Duration.ofDays(31).toMillis();
+        assertThatThrownBy(() -> provider.cleanup(afterRetention)).isInstanceOf(RuntimeException.class);
+        assertThat(provider.metadata(id)).isEqualTo(before);
+        assertThat(staging.getStagedData(id)).isNotNull();
+        assertThat(provider.getQueueSize(QUEUE.getDlqKey())).isEqualTo(1);
+    }
+
+    @Test
     void secondJobWaitsUntilFirstHandlerCompletes() throws InterruptedException {
         enqueue("first", "second");
         CountDownLatch entered = new CountDownLatch(1);
