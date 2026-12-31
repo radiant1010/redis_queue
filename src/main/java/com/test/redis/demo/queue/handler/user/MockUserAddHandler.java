@@ -8,6 +8,7 @@ import lombok.RequiredArgsConstructor;
 import lombok.extern.slf4j.Slf4j;
 import org.springframework.context.annotation.Profile;
 import org.springframework.stereotype.Component;
+import java.util.List;
 
 @Component
 @Profile("!database")
@@ -23,8 +24,10 @@ public class MockUserAddHandler implements JobHandler {
 
     @Override
     public boolean process(String jobId) {
+        // Outside the try block: an unreachable Redis is not a failed call and must not be reported as one.
+        List<UserDTO> users = staging.getStagedData(jobId);
         try {
-            client.execute(jobId, staging.getStagedData(jobId));
+            client.execute(jobId, users);
             return true;
         } catch (Exception failure) {
             if (Thread.currentThread().isInterrupted()) {

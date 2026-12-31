@@ -30,7 +30,8 @@ public class UserWriter {
         for (int i = 0; i < users.size(); i++) {
             UserDTO user = users.get(i);
             if (user == null || user.email() == null || !user.email().contains("@")
-                    || user.displayName() == null || user.displayName().isBlank()) {
+                    || user.displayName() == null || user.displayName().isBlank()
+                    || user.email().length() > 320 || user.displayName().length() > 200) {
                 throw new JobProcessingException(INVALID_USER);
             }
             jdbc.update("INSERT INTO app_user(job_id, item_index, email, display_name) VALUES (?, ?, ?, ?)",
