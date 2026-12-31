@@ -16,6 +16,8 @@ public class QueuePolicy {
     private Duration stuckThreshold = Duration.ofMinutes(5);
     private Duration alertCooldown = Duration.ofMinutes(5);
     private int maxAttempts = 3;
+    /** How long a crashed instance blocks its successor. A live holder renews it every third of this time. */
+    private Duration leaseTtl = Duration.ofSeconds(15);
 
     @PostConstruct
     public void validate() {
@@ -23,7 +25,8 @@ public class QueuePolicy {
                 || metadataRetention.compareTo(dlqRetention) <= 0
                 || expiryWarning.isNegative() || expiryWarning.compareTo(dlqRetention) >= 0
                 || stuckThreshold.isNegative() || stuckThreshold.isZero()
-                || alertCooldown.isNegative() || alertCooldown.isZero() || maxAttempts < 1) {
+                || alertCooldown.isNegative() || alertCooldown.isZero() || maxAttempts < 1
+                || leaseTtl.toMillis() < 1000) {
             throw new IllegalArgumentException("Invalid queue retention / retry policy");
         }
     }

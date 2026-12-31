@@ -1,7 +1,7 @@
 -- All state transitions for one job run atomically on a standalone Redis instance.
--- KEYS: data, metadata, pending, processing, dlq, job index, retention index, counters.
+-- KEYS: data, metadata, pending, processing, dlq, job index, retention index, counters, lease.
 -- ARGV: operation, payload JSON, now, data JSON (or empty), error code, data TTL ms,
---       metadata TTL ms, max manual attempts.
+--       metadata TTL ms, max manual attempts, lease owner.
 local op, payload, now = ARGV[1], ARGV[2], tonumber(ARGV[3])
 local job = cjson.decode(payload)
 local function check(key, expected)
@@ -25,6 +25,19 @@ end
 local function required(field)
     return redis.call('HGET', KEYS[2], field) or error('Job metadata is missing ' .. field)
 end
+if op == 'START' or op == 'SUCCESS' or op == 'FAIL' or op == 'RECOVER' then
+    check(KEYS[3], 'list')
+    check(KEYS[4], 'list')
+    -- Fence out an instance whose lease moved on while it was working or frozen.
+    if redis.call('GET', KEYS[9]) ~= ARGV[9] then
+        -- Hand back a job it popped too late, unless the new holder already recovered it.
+        if op == 'START' and state == 'PENDING' and redis.call('LPOS', KEYS[4], payload) then
+            redis.call('RPUSH', KEYS[3], payload)
+            redis.call('LREM', KEYS[4], 1, payload)
+        end
+        return -5
+    end
+end
 if op == 'REGISTER' then
     check(KEYS[1], 'string')
     check(KEYS[3], 'list')
@@ -36,15 +49,12 @@ if op == 'REGISTER' then
     redis.call('ZADD', KEYS[6], now, job.jobId)
     return 1
 elseif op == 'START' then
-    check(KEYS[4], 'list')
-    if state ~= 'PENDING' then return -1 end
-    member(KEYS[4])
+    if state ~= 'PENDING' or not redis.call('LPOS', KEYS[4], payload) then return -1 end
     local attempt = redis.call('HINCRBY', KEYS[2], 'attempts', 1)
     update('PROCESSING')
     redis.call('HSET', KEYS[2], 'attempt.' .. attempt .. '.startedAt', now)
     return 1
 elseif op == 'SUCCESS' then
-    check(KEYS[4], 'list')
     if state ~= 'PROCESSING' then return -1 end
     member(KEYS[4])
     local attempt = required('attempts')
@@ -58,7 +68,6 @@ elseif op == 'SUCCESS' then
     redis.call('HINCRBY', KEYS[8], 'succeeded', 1)
     return 1
 elseif op == 'FAIL' then
-    check(KEYS[4], 'list')
     check(KEYS[5], 'list')
     if state ~= 'PROCESSING' then return -1 end
     member(KEYS[4])
@@ -90,8 +99,6 @@ elseif op == 'RETRY' then
     redis.call('ZREM', KEYS[7], job.jobId)
     return 1
 elseif op == 'RECOVER' then
-    check(KEYS[3], 'list')
-    check(KEYS[4], 'list')
     if state ~= 'PROCESSING' and state ~= 'PENDING' then return -1 end
     member(KEYS[4])
     local attempt = required('attempts')
