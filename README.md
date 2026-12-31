@@ -33,7 +33,7 @@
 ```mermaid
 flowchart LR
     A[작업 등록] --> B[Pending]
-    B -->|락 보유 인스턴스만| C[Processing]
+    B -->|Lease 보유 인스턴스만| C[Processing]
     C --> D[Handler]
     D -->|성공| E[완료, 작업 데이터 삭제]
     D -->|최종 실패| F[DLQ]
@@ -45,15 +45,15 @@ flowchart LR
 
 ### 1. 상태 변경은 Lua 한 번으로, 검증은 쓰기 전에
 
-작업 하나가 상태 전환될 때 목록, 메타데이터, 작업 데이터(Staging), 만료 예약, 집계가 함께 바뀝니다. 여러 명령으로 나눠 호출하면 중간 장애 시 상태가 어긋나므로 [workflow.lua](src/main/resources/queue/workflow.lua) 한 번의 실행으로 처리합니다.
+작업의 상태가 전이될 때 목록, 메타데이터, 작업 데이터(Staging), 만료 예약, 집계가 함께 바뀝니다. 여러 명령으로 나눠 호출하면 중간 장애 시 상태가 어긋나므로 [workflow.lua](src/main/resources/queue/workflow.lua) 한 번의 실행으로 처리합니다.
 
-Redis Lua 스크립트는 실행 중 오류가 나도 이전 쓰기를 자동 롤백하지 않습니다. 그래서 키 타입, 현재 상태, 큐 멤버십, 이후 쓰기에 필요한 필드까지 먼저 검증하고 어긋나면 아무것도 쓰지 않고 중단합니다.
+Redis Lua 스크립트는 실행 중 오류가 나도 이전 쓰기를 자동 롤백하지 않습니다. 그래서 키 타입, 현재 상태, 작업이 있어야 할 큐에 있는지, 이후 쓰기에 필요한 필드까지 먼저 검증하고 어긋나면 아무것도 쓰지 않고 중단합니다.
 
 ### 2. 롤링 배포로 인스턴스가 겹쳐도 한 곳에서만 처리
 
-롤링 배포 중에는 서버를 한 대만 운영해도 잠시 두 대가 동시에 뜹니다. [QueueJobConsumer](src/main/java/com/test/redis/demo/queue/consumer/QueueJobConsumer.java)는 Redis 소유권 락(Lease 락)을 확보한 인스턴스에서만 작업을 가져오고, 나머지는 `STANDBY`로 대기합니다.
+롤링 배포 중에는 서버를 한 대만 운영해도 잠시 두 대가 동시에 뜹니다. [QueueJobConsumer](src/main/java/com/test/redis/demo/queue/consumer/QueueJobConsumer.java)는 Redis Lease(만료 시간이 있는 소유권 락)를 확보한 인스턴스에서만 작업을 가져오고, 나머지는 `STANDBY`로 대기합니다.
 
-단순 락만으로는 GC 정지 등으로 지연된 인스턴스의 뒤늦은 완료 처리를 막을 수 없습니다. 그래서 상태 전환을 수행하는 Lua 안에서 락 소유자를 다시 확인하고, 소유권을 잃은 인스턴스의 요청은 거부합니다.
+Lease만으로는 GC 정지 등으로 지연된 인스턴스의 뒤늦은 완료 처리를 막을 수 없습니다. 그래서 상태 전이를 수행하는 Lua 안에서 Lease 소유자를 다시 확인하고, Lease를 잃은 인스턴스의 요청은 거부합니다.
 
 ### 3. Redis보다 먼저 멈추는 종료 순서
 
@@ -80,7 +80,7 @@ Redis Lua 스크립트는 실행 중 오류가 나도 이전 쓰기를 자동 �
 |---|---|---|
 | 1,000건 처리 중 강제 종료 시 Redis에는 완료, DB에는 누락 (1회 64건, 3회 166건) | H2 기본 설정(`WRITE_DELAY`)으로 커밋을 디스크에 지연 기록 | 커밋마다 즉시 디스크 기록(`WRITE_DELAY=0`) |
 | Redis 연결 일시 단절 후 복구돼도 큐가 영구 정지 | 연결 오류와 데이터 오류를 구분하지 않고 Consumer를 중지 | 연결 오류는 `RECONNECTING` 자동 재시도, 데이터 오류만 중지 |
-| 롤링 배포 겹침 시 같은 작업 동시 실행 및 새 인스턴스 정지 | 기동 직후 실행 중인 `Processing` 작업까지 무조건 복구 | 소유권 락(Lease 락)과 Lua 소유자 검증 도입 |
+| 롤링 배포 겹침 시 같은 작업 동시 실행 및 새 인스턴스 정지 | 기동 직후 실행 중인 `Processing` 작업까지 무조건 복구 | Lease와 Lua 소유자 검증 도입 |
 
 ## 테스트와 성능 측정
 

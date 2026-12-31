@@ -36,7 +36,7 @@ class QueueBenchmark {
     @Container
     static final GenericContainer<?> REDIS = RedisTestSupport.newRedisContainer();
 
-    // 첫 실행은 JVM 예열용이다.
+    // 첫 실행은 JVM 워밍업용이다.
     @ParameterizedTest
     @ValueSource(ints = {500, 1_000, 10_000})
     void backlog(int jobs, @TempDir Path directory) throws Exception {

@@ -139,7 +139,7 @@ class QueueReliabilityIntegrationTest {
         assertThat(entered.await(10, TimeUnit.SECONDS)).isTrue();
 
         Instance newApp = new Instance().start(id -> events.add("new:" + id));
-        Thread.sleep(2000); // 이 테스트의 락 TTL은 1초이므로 그동안 갱신돼야 한다.
+        Thread.sleep(2000); // 이 테스트의 Lease TTL은 1초이므로 그동안 갱신돼야 한다.
         assertThat(events).containsExactly("old:running");
         assertThat(newApp.consumer.getState()).isEqualTo("STANDBY");
 
@@ -162,7 +162,7 @@ class QueueReliabilityIntegrationTest {
         Instance oldApp = new Instance().start(id -> { oldEntered.countDown(); return awaitLatch(oldRelease); });
         enqueue("job");
         assertThat(oldEntered.await(10, TimeUnit.SECONDS)).isTrue();
-        // 인스턴스가 락 TTL보다 오래 멈췄던 상황을 재현한다.
+        // 인스턴스가 Lease TTL보다 오래 멈췄던 상황을 재현한다.
         observer.redis.opsForValue().set(LEASE_KEY, "someone-else", Duration.ofMillis(500));
         Instance newApp = new Instance().start(id -> { newEntered.countDown(); return awaitLatch(newRelease); });
         assertThat(newEntered.await(10, TimeUnit.SECONDS)).isTrue();
@@ -240,11 +240,11 @@ class QueueReliabilityIntegrationTest {
                 return Integer.parseInt(observer.provider.counters().getOrDefault("succeeded", "0")) >= count;
             });
         } finally {
-            process.destroyForcibly().waitFor(); // kill -9처럼 종료 훅을 실행하지 않는다.
+            process.destroyForcibly().waitFor(); // kill -9처럼 shutdown hook을 실행하지 않는다.
         }
     }
 
-    /** Redis 연결, 락 소유자 ID, Consumer 스레드를 따로 갖는 앱 인스턴스 하나. */
+    /** Redis 연결, Lease 소유자 ID, Consumer 스레드를 따로 갖는 앱 인스턴스 하나. */
     private class Instance {
         final LettuceConnectionFactory factory = new LettuceConnectionFactory(
                 new RedisStandaloneConfiguration(REDIS.getHost(), REDIS.getMappedPort(6379)),

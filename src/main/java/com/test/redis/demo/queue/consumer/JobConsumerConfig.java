@@ -21,7 +21,7 @@ public class JobConsumerConfig {
                 .filter(handler -> handler.getJobType().getQueueType() == QueueType.USER)
                 .collect(Collectors.toList());
 
-        // 필터링된 핸들러가 없는 경우 로그를 남겨서 디버깅을 쉽게 할 수 있습니다.
+        // 필터링된 Handler가 없는 경우 로그를 남겨서 디버깅을 쉽게 할 수 있습니다.
         if (userHandlers.isEmpty()) {
             log.warn("USER 타입에 해당하는 JobHandler를 찾을 수 없습니다.");
         }

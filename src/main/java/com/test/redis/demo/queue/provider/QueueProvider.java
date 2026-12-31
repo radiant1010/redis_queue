@@ -30,7 +30,7 @@ public class QueueProvider {
         script.setResultType(Long.class);
         return script;
     }
-    // PEXPIRE에 0을 주면 키가 삭제되므로 단일 스크립트로 락 연장과 반납을 함께 처리한다.
+    // PEXPIRE에 0을 주면 키가 삭제되므로 단일 스크립트로 Lease 연장과 반납을 함께 처리한다.
     private static final RedisScript<Long> EXPIRE_OWN_LEASE = RedisScript.of(
             "if redis.call('GET', KEYS[1]) == ARGV[1] then return redis.call('PEXPIRE', KEYS[1], ARGV[2]) end return 0", Long.class);
     private final String owner = UUID.randomUUID().toString();
@@ -41,7 +41,7 @@ public class QueueProvider {
     public static String metadataKey(String id) { return "queue:job:" + id; }
     public static String dataKey(QueueType queue, String id) { return queue.getStagingKey() + ":" + id; }
 
-    /** 큐별로 한 번에 하나의 인스턴스만 소비하도록 소유권 락을 확보한다. */
+    /** 큐별로 한 번에 하나의 인스턴스만 소비하도록 Lease를 확보한다. */
     public boolean acquireLease(QueueType queue) {
         return renewLease(queue) || Boolean.TRUE.equals(
                 redisTemplate.opsForValue().setIfAbsent(queue.getLeaseKey(), owner, policy.getLeaseTtl()));
@@ -178,7 +178,7 @@ public class QueueProvider {
                 Long.toString(policy.getMetadataRetention().toMillis()), Integer.toString(policy.getMaxAttempts()), owner);
     }
 
-    // 소유권을 잃은 경우 Consumer를 멈추지 않고 락과 Processing 상태를 다시 확인한다.
+    // 소유권을 잃은 경우 Consumer를 멈추지 않고 Lease와 Processing 상태를 다시 확인한다.
     private void requireClaim(Long result) {
         if (result != null && result == -1) throw new ClaimLostException();
         requireSuccess(result);
