@@ -30,8 +30,8 @@ public class StagingManageService<T> {
     }
 
     /**
-     * The same key with the same data returns the first job while its metadata is retained.
-     * The data is part of the job ID, so reusing a key by mistake never drops different data.
+     * 같은 Idempotency-Key와 같은 본문이면 메타데이터 보존 기간 동안 기존 jobId를 반환한다.
+     * 본문을 jobId 생성에 포함해 키를 잘못 재사용해도 다른 데이터가 누락되지 않게 한다.
      */
     public String processAndEnqueue(List<T> data, String idempotencyKey) {
         if (idempotencyKey == null) return processAndEnqueue(data);

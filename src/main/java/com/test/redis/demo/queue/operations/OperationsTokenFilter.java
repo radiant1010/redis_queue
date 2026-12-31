@@ -19,7 +19,7 @@ public class OperationsTokenFilter extends OncePerRequestFilter {
 
     public OperationsTokenFilter(@Value("${queue.ops.token:}") String token) { this.token = token; }
 
-    // Exact paths only. The dashboard page holds no data, and health shows nothing but UP or DOWN.
+    // 정확히 일치하는 공개 경로만 허용한다 (대시보드 정적 화면과 UP/DOWN 헬스 체크).
     @Override
     protected boolean shouldNotFilter(HttpServletRequest request) {
         return "GET".equals(request.getMethod()) && PUBLIC_PATHS.contains(request.getRequestURI());

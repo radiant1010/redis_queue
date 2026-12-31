@@ -1,7 +1,7 @@
--- All state transitions for one job run atomically on a standalone Redis instance.
--- KEYS: data, metadata, pending, processing, dlq, job index, retention index, counters, lease.
--- ARGV: operation, payload JSON, now, data JSON (or empty), error code, data TTL ms,
---       metadata TTL ms, max manual attempts, lease owner.
+-- 단일 Redis 인스턴스에서 작업 상태 전이를 원자적으로 수행한다.
+-- KEYS: data, metadata, pending, processing, dlq, job index, retention index, counters, lease
+-- ARGV: operation, payload JSON, now, data JSON(없으면 빈 문자열), error code, data TTL ms,
+--       metadata TTL ms, 최대 수동 재처리 횟수, 락 소유자 ID
 local op, payload, now = ARGV[1], ARGV[2], tonumber(ARGV[3])
 local job = cjson.decode(payload)
 local function check(key, expected)
@@ -21,16 +21,16 @@ end
 local function member(key, rank)
     if not redis.call('LPOS', key, payload, 'RANK', rank or 1) then error('Job missing from expected queue') end
 end
--- Redis does not roll back a failed script, so read what later writes depend on first.
+-- Redis Lua는 중간 오류 시 롤백되지 않으므로 쓰기에 필요한 필드를 먼저 검증한다.
 local function required(field)
     return redis.call('HGET', KEYS[2], field) or error('Job metadata is missing ' .. field)
 end
 if op == 'START' or op == 'SUCCESS' or op == 'FAIL' or op == 'RECOVER' then
     check(KEYS[3], 'list')
     check(KEYS[4], 'list')
-    -- Fence out an instance whose lease moved on while it was working or frozen.
+    -- 락이 다른 인스턴스로 넘어간 경우 지연된 요청을 차단한다.
     if redis.call('GET', KEYS[9]) ~= ARGV[9] then
-        -- Hand back a job it popped too late, unless the new holder already recovered it.
+        -- 소유권 상실 직후 꺼낸 작업이 아직 미복구 상태라면 Pending 앞으로 되돌린다.
         if op == 'START' and state == 'PENDING' and redis.call('LPOS', KEYS[4], payload) then
             redis.call('RPUSH', KEYS[3], payload)
             redis.call('LREM', KEYS[4], 1, payload)
@@ -102,7 +102,7 @@ elseif op == 'RECOVER' then
     if state ~= 'PROCESSING' and state ~= 'PENDING' then return -1 end
     member(KEYS[4])
     local attempt = required('attempts')
-    -- Append at the pop end so interrupted work precedes existing Pending jobs.
+    -- 중단된 작업을 기존 Pending 대기 작업보다 먼저 실행하도록 꺼내는 쪽 끝에 삽입한다.
     redis.call('RPUSH', KEYS[3], payload)
     redis.call('LREM', KEYS[4], 1, payload)
     if state == 'PROCESSING' then
@@ -115,7 +115,7 @@ elseif op == 'RECOVER' then
 elseif op == 'CLEANUP' then
     check(KEYS[5], 'list')
     if state == 'DLQ' and tonumber(redis.call('HGET', KEYS[2], 'expiresAt')) <= now then
-        -- The oldest failures are at the tail: searching from there keeps cleanup cheap on a long DLQ.
+        -- 가장 오래된 실패 항목이 리스트 꼬리에 있으므로 뒤에서부터 탐색해 정리 비용을 줄인다.
         member(KEYS[5], -1)
         local metadataExpiresAt = required('metadataExpiresAt')
         redis.call('DEL', KEYS[1])

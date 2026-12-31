@@ -122,7 +122,7 @@ async function api(path, options = {}) {
     ?? body.error ?? "요청 실패: " + response.status);
 }
 
-// Every value goes through textContent, so nothing returned by the API is parsed as HTML.
+// API 응답은 모두 textContent로 렌더링해 HTML 삽입(XSS)을 방지한다.
 function cell(row, value, className) {
   const td = row.insertCell();
   if (value instanceof Node) td.append(value); else td.textContent = value ?? "-";
@@ -135,7 +135,7 @@ function state(text) {
   element.textContent = text;
   return element;
 }
-// Redraw only when the data changed, so a button is never replaced while it is being pressed.
+// 데이터가 바뀐 경우에만 테이블을 다시 그려 클릭 중 버튼 교체를 방지한다.
 const drawn = {};
 function fill(id, items, columns, addRow) {
   const data = JSON.stringify(items);

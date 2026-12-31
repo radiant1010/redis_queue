@@ -30,7 +30,7 @@ public class QueueProvider {
         script.setResultType(Long.class);
         return script;
     }
-    // PEXPIRE with 0 deletes the key, so the same script renews and releases.
+    // PEXPIRE에 0을 주면 키가 삭제되므로 단일 스크립트로 락 연장과 반납을 함께 처리한다.
     private static final RedisScript<Long> EXPIRE_OWN_LEASE = RedisScript.of(
             "if redis.call('GET', KEYS[1]) == ARGV[1] then return redis.call('PEXPIRE', KEYS[1], ARGV[2]) end return 0", Long.class);
     private final String owner = UUID.randomUUID().toString();
@@ -41,7 +41,7 @@ public class QueueProvider {
     public static String metadataKey(String id) { return "queue:job:" + id; }
     public static String dataKey(QueueType queue, String id) { return queue.getStagingKey() + ":" + id; }
 
-    /** Only one application instance consumes a queue at a time. Returns false while another one holds the lease. */
+    /** 큐별로 한 번에 하나의 인스턴스만 소비하도록 소유권 락을 확보한다. */
     public boolean acquireLease(QueueType queue) {
         return renewLease(queue) || Boolean.TRUE.equals(
                 redisTemplate.opsForValue().setIfAbsent(queue.getLeaseKey(), owner, policy.getLeaseTtl()));
@@ -66,7 +66,7 @@ public class QueueProvider {
         requireSuccess(transition("REGISTER", job, toJson(data), "", System.currentTimeMillis()));
     }
 
-    // Low-level registration without staging, useful for handlers with an external data source.
+    // 외부 데이터 소스를 사용하는 Handler용 Staging 없는 등록 메서드
     public void enqueue(String queueName, JobPayload job) {
         if (!queueName.equals(job.jobType().getQueueType().getPendingKey())) {
             throw new IllegalArgumentException("Unknown pending queue");
@@ -77,7 +77,7 @@ public class QueueProvider {
     public Optional<JobPayload> dequeueAndMoveToProcessing(String pendingKey, String processingKey, Duration timeout) {
         MoveFrom<String> from = MoveFrom.fromTail(pendingKey);
         MoveTo<String> to = MoveTo.toHead(processingKey);
-        // A blocking command opens its own connection every time, so block only when nothing is waiting.
+        // blocking 명령(BLMOVE)은 호출마다 전용 연결을 열므로 대기 작업이 없을 때만 사용한다.
         String json = redisTemplate.opsForList().move(from, to);
         if (json == null) json = redisTemplate.opsForList().move(from, to, timeout);
         if (json == null) return Optional.empty();
@@ -105,7 +105,7 @@ public class QueueProvider {
     public void recover(QueueType queue) {
         List<String> entries = redisTemplate.opsForList().range(queue.getProcessingKey(), 0, -1);
         if (entries == null) return;
-        // Validate all entries first. Invalid legacy/corrupt data is never silently removed.
+        // 모든 항목을 먼저 검증해 손상된 데이터가 조용히 삭제되지 않도록 한다.
         List<JobPayload> jobs = entries.stream().map(this::fromJson).toList();
         for (JobPayload job : jobs) {
             if (job.jobType().getQueueType() != queue || metadata(job.jobId()).isEmpty()) {
@@ -178,7 +178,7 @@ public class QueueProvider {
                 Long.toString(policy.getMetadataRetention().toMillis()), Integer.toString(policy.getMaxAttempts()), owner);
     }
 
-    // The consumer reacts to a lost claim by checking the lease and Processing again, not by stopping.
+    // 소유권을 잃은 경우 Consumer를 멈추지 않고 락과 Processing 상태를 다시 확인한다.
     private void requireClaim(Long result) {
         if (result != null && result == -1) throw new ClaimLostException();
         requireSuccess(result);

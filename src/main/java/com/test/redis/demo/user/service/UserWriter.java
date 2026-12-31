@@ -20,7 +20,7 @@ public class UserWriter {
                 "SELECT COUNT(*) > 0 FROM processed_job WHERE job_id = ?", Boolean.class, jobId));
     }
 
-    // The receipt and business rows commit together. A failed insert rolls back both.
+    // 처리 이력과 업무 행을 같은 트랜잭션으로 저장하며, 실패 시 함께 롤백한다.
     @Transactional
     public void insertOnce(String jobId, List<UserDTO> users) {
         if (isProcessed(jobId)) return;

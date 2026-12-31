@@ -16,7 +16,7 @@ public class QueuePolicy {
     private Duration stuckThreshold = Duration.ofMinutes(5);
     private Duration alertCooldown = Duration.ofMinutes(5);
     private int maxAttempts = 3;
-    /** How long a crashed instance blocks its successor. A live holder renews it every third of this time. */
+    /** 강제 종료된 인스턴스의 소유권 락 만료 시간 (활성 인스턴스는 이 시간의 1/3 간격으로 갱신). */
     private Duration leaseTtl = Duration.ofSeconds(15);
 
     @PostConstruct

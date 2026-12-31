@@ -25,14 +25,14 @@ public class MockUserAddHandler implements JobHandler {
 
     @Override
     public boolean process(String jobId) {
-        // Outside the try block: an unreachable Redis is not a failed call and must not be reported as one.
+        // Redis 연결 오류를 외부 호출 실패로 오인하지 않도록 try 블록 밖에서 조회한다.
         List<UserDTO> users = staging.getStagedData(jobId);
         try {
             client.execute(jobId, users);
             return true;
         } catch (Exception failure) {
             if (Thread.currentThread().isInterrupted()) {
-                // Shutdown interruption is not a terminal business failure.
+                // 종료 인터럽트는 업무 실패가 아니므로 알림 없이 복구 대상으로 남긴다.
                 throw new IllegalStateException("CLIENT_INTERRUPTED", failure);
             }
             try {

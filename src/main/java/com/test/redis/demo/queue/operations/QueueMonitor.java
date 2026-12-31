@@ -39,7 +39,7 @@ public class QueueMonitor {
     }
 
     public synchronized void tick(long now) {
-        // If monitoring fails, still attempt notification even when Redis is unavailable.
+        // Redis 연결이 끊겨 모니터링이 실패하더라도 장애 알림 발송은 시도한다.
         try {
             for (QueueJobConsumer consumer : consumers) {
                 String key = "consumer-" + consumer.getQueueType();

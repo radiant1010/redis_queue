@@ -38,7 +38,7 @@ public class WebhookNotifier {
         }
     }
 
-    // Called by the maintenance worker, never by a job handler. Failed sends remain eligible.
+    // 작업 처리 스레드가 아닌 유지보수 스케줄러에서만 호출한다 (발송 실패 시 다음 주기에 재시도).
     public synchronized boolean send(String key, String text, long now) {
         Long previous = lastSent.get(key);
         if (previous != null && now - previous < policy.getAlertCooldown().toMillis()) return false;

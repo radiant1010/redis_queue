@@ -24,7 +24,7 @@ public class MockUserJobClient implements UserJobClient {
     @Override
     public void execute(String jobId, List<UserDTO> users) {
         if (users == null || users.isEmpty()) throw new IllegalArgumentException("MISSING_STAGING");
-        // Reserved fixture addresses control only the local mock. No HTTP requests are sent.
+        // 로컬 Mock 시나리오 식별용 예약 주소 (실제 HTTP 요청은 보내지 않는다).
         String email = users.get(0).email();
         int failures = "retry@example.invalid".equals(email) ? 2
                 : "fail@example.invalid".equals(email) ? 3

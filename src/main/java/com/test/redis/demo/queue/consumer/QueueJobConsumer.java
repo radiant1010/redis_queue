@@ -66,7 +66,7 @@ public class QueueJobConsumer implements JobConsumer {
     public void start() {
         this.aborted = false;
         this.running = true;
-        state = "STARTING"; // The consumer thread takes the lease and recovers interrupted work.
+        state = "STARTING"; // Consumer 스레드가 소유권 락을 확보한 뒤 미완료 작업을 복구한다.
     }
 
     @Override
@@ -105,7 +105,7 @@ public class QueueJobConsumer implements JobConsumer {
                 pause();
                 return;
             }
-            // This thread has no work in progress here, so anything in Processing was interrupted.
+            // 이 시점에는 진행 중인 작업이 없으므로 Processing에 남은 항목은 중단된 작업으로 복구한다.
             queueProvider.recover(queueType);
             changeState("RUNNING");
             queueProvider.dequeueAndMoveToProcessing(pendingKey, processingKey, Duration.ofSeconds(5))
@@ -129,7 +129,7 @@ public class QueueJobConsumer implements JobConsumer {
         }
     }
 
-    // Connection-level failures heal by themselves. An error reply such as a wrong key type does not.
+    // 연결 계열 오류는 자동 복구 대상이고, 키 타입 오류 등 명령 실행 오류는 데이터 오류로 중지한다.
     private static boolean isRedisUnavailable(Throwable e) {
         for (Throwable cause = e; cause != null; cause = cause.getCause()) {
             if (cause instanceof RedisLoadingException || cause instanceof RedisReadOnlyException) return true;
@@ -155,7 +155,7 @@ public class QueueJobConsumer implements JobConsumer {
 
     private void renewLease() {
         try {
-            queueProvider.renewLease(queueType); // No effect unless this instance holds the lease.
+            queueProvider.renewLease(queueType); // 락 소유자인 경우에만 TTL을 연장한다.
         } catch (Exception e) {
             log.warn("[{}] 락 갱신 실패: {}", consumerName, e.toString());
         }
@@ -165,7 +165,7 @@ public class QueueJobConsumer implements JobConsumer {
         try {
             queueProvider.releaseLease(queueType);
         } catch (Exception e) {
-            // Interrupted or disconnected: the lease expires on its own.
+            // 인터럽트나 연결 단절로 반납에 실패하면 TTL 만료 후 자동 해제된다.
             log.warn("[{}] 락을 반납하지 못했습니다. TTL 이후 자동 만료됩니다: {}", consumerName, e.toString());
         }
     }
@@ -185,10 +185,10 @@ public class QueueJobConsumer implements JobConsumer {
                 if (Thread.currentThread().isInterrupted()) {
                     throw new IllegalStateException("Job interrupted; preserved in Processing", e);
                 }
-                if (isRedisUnavailable(e)) throw e; // Not a job failure: rerun it once Redis is back.
+                if (isRedisUnavailable(e)) throw e; // 작업 실패가 아니라 Redis 연결 오류이므로 재실행 대상으로 넘긴다.
                 reason = e instanceof JobProcessingException failure
                         ? failure.getCode().name() : e.getClass().getSimpleName();
-                // Exception messages can quote submitted values (H2 does), so they stay out of the default log level.
+                // 예외 메시지에 사용자 입력값이 포함될 수 있어 기본 로그 레벨에서는 제외한다.
                 log.error("[{}] Job 처리 실패: jobId={}, reason={}, at={}", consumerName, job.jobId(), reason,
                         e.getStackTrace().length == 0 ? "unknown" : e.getStackTrace()[0]);
                 log.debug("[{}] Job 처리 실패 상세: jobId={}", consumerName, job.jobId(), e);
@@ -211,7 +211,7 @@ public class QueueJobConsumer implements JobConsumer {
     }
 
     private void recordDuration(String outcome, long startedAt) {
-        // Spring Boot adds its registries to the global one.
+        // Spring Boot가 Micrometer 글로벌 레지스트리에 Prometheus 레지스트리를 자동 연결한다.
         Metrics.timer("queue.job.duration", "queue", queueType.name(), "outcome", outcome)
                 .record(System.nanoTime() - startedAt, TimeUnit.NANOSECONDS);
     }

@@ -12,7 +12,7 @@ import org.springframework.context.annotation.Configuration;
 import java.util.List;
 import java.util.Map;
 
-/** Prometheus gauges and the health status. Job durations are recorded by the consumer. */
+/** Prometheus 큐 길이 게이지와 헬스 체크 빈 설정 (작업 처리 시간은 Consumer가 기록). */
 @Configuration
 public class QueueObservability {
     @Bean
@@ -26,7 +26,7 @@ public class QueueObservability {
         };
     }
 
-    /** STANDBY is healthy: during a rolling deploy the new instance waits for the old one. */
+    /** 롤링 배포 중 대기 중인 STANDBY 인스턴스도 정상(UP)으로 응답한다. */
     @Bean
     public HealthIndicator queueConsumerHealthIndicator(List<QueueJobConsumer> consumers) {
         return () -> consumers.stream().anyMatch(consumer -> "FAILED".equals(consumer.getState()))

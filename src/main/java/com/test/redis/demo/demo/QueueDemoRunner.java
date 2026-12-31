@@ -9,7 +9,7 @@ import org.springframework.context.annotation.Profile;
 import org.springframework.stereotype.Component;
 import java.util.List;
 
-/** Opt-in demo: each application start with the demo profile submits three jobs. */
+/** demo 프로필 활성화 시 시연용 작업 3건을 자동 등록한다. */
 @Component
 @Profile("demo")
 @RequiredArgsConstructor

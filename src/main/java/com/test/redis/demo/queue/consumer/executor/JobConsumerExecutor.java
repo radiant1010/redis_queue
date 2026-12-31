@@ -17,7 +17,7 @@ import java.util.concurrent.Executors;
 import java.util.concurrent.TimeUnit;
 import java.util.concurrent.atomic.AtomicInteger;
 
-/** Stops workers before Spring advances to Redis's lower shutdown phase. */
+/** Spring 종료 시 Redis 연결 팩토리보다 먼저 Consumer 워커를 중지한다. */
 @Slf4j
 @Component
 @ConditionalOnProperty(name = "queue.consumer.enabled", havingValue = "true", matchIfMissing = true)
@@ -101,13 +101,13 @@ public class JobConsumerExecutor implements SmartLifecycle {
         try {
             if (!stoppingExecutor.awaitTermination(gracePeriod.toMillis(), TimeUnit.MILLISECONDS)) {
                 log.warn("Consumer grace period elapsed; cancelling work before Redis shutdown");
-                // Fence late acknowledgements even when a custom handler swallows interruption.
+                // 인터럽트를 무시하는 Handler의 뒤늦은 완료 처리를 차단한다.
                 consumers.forEach(consumer -> consumer.abort());
                 stoppingExecutor.shutdownNow();
                 if (!stoppingExecutor.awaitTermination(interruptWait.toMillis(), TimeUnit.MILLISECONDS)) {
                     log.error("Consumer ignored cancellation; Processing jobs remain for recovery. "
                             + "Spring may reach its shutdown deadline before this handler exits.");
-                    // Never report a live worker as terminated. Custom handlers must bound I/O and honor cancellation.
+                    // 실행 중인 워커를 종료 완료로 거짓 보고하지 않는다. 외부 Handler는 자체 타임아웃과 취소 처리가 필요하다.
                     while (!stoppingExecutor.awaitTermination(1, TimeUnit.SECONDS)) { }
                 }
             }
