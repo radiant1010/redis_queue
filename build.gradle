@@ -37,9 +37,9 @@ dependencies {
 	testImplementation 'org.springframework.boot:spring-boot-starter-webmvc-test'
 	testRuntimeOnly 'org.junit.platform:junit-platform-launcher'
 
-	// redis
+	// Redis 연동
 	implementation 'org.springframework.boot:spring-boot-starter-data-redis'
-	// test
+	// Testcontainers 통합 테스트
 	testImplementation 'org.testcontainers:testcontainers-junit-jupiter'
 	testImplementation 'org.testcontainers:testcontainers'
 }

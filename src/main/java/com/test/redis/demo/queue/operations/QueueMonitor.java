@@ -48,7 +48,7 @@ public class QueueMonitor {
                 } else notifier.clear(key);
             }
             long failed = Long.parseLong(provider.counters().getOrDefault("failed", "0"));
-            if (failed < notifiedFailures) notifiedFailures = failed; // Redis counters were reset.
+            if (failed < notifiedFailures) notifiedFailures = failed; // Redis 카운터가 초기화된 경우
             if (failed > notifiedFailures && notifier.send("dlq",
                     "DLQ failures since last notification: " + (failed - notifiedFailures), now)) {
                 notifiedFailures = failed;
