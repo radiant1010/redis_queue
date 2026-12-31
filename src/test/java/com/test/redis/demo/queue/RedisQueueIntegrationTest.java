@@ -35,6 +35,7 @@ import static org.assertj.core.api.Assertions.*;
 import static org.awaitility.Awaitility.await;
 
 @Testcontainers
+@org.junit.jupiter.api.extension.ExtendWith(org.springframework.boot.test.system.OutputCaptureExtension.class)
 @org.springframework.test.context.ActiveProfiles("database")
 @SpringBootTest(properties = {"queue.consumer.enabled=false", "queue.maintenance.enabled=false",
         "spring.datasource.url=jdbc:h2:mem:queue-test;DB_CLOSE_DELAY=-1", "queue.ops.token=test-secret"})
@@ -548,6 +549,23 @@ class RedisQueueIntegrationTest {
         assertThat(provider.metadata(id)).isEqualTo(before);
         assertThat(staging.getStagedData(id)).isNotNull();
         assertThat(provider.getQueueSize(QUEUE.getDlqKey())).isEqualTo(1);
+    }
+
+    @Test
+    void failureLogsDoNotContainSubmittedValues(org.springframework.boot.test.system.CapturedOutput output) {
+        String tooLong = "PRIVATE-NAME-".repeat(20);
+        String id = users.submitJob(List.of(new UserDTO("long@example.com", tooLong)));
+        start(userHandler);
+        await().atMost(WAIT).untilAsserted(() -> assertThat(provider.metadata(id)).containsEntry("lastFailure", "INVALID_USER"));
+        assertThat(output.getAll()).doesNotContain("PRIVATE-NAME-");
+    }
+
+    @Test
+    void unexpectedHandlerErrorIsLoggedByTypeWithoutItsMessage(org.springframework.boot.test.system.CapturedOutput output) {
+        enqueue("throws");
+        start(handler(ignored -> { throw new IllegalStateException("rejected private@example.com"); }));
+        await().atMost(WAIT).untilAsserted(() -> assertDlq("throws"));
+        assertThat(output.getAll()).contains("reason=IllegalStateException").doesNotContain("private@example.com");
     }
 
     @Test

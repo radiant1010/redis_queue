@@ -110,7 +110,10 @@ public class QueueJobConsumer implements JobConsumer {
                 }
                 reason = e instanceof JobProcessingException failure
                         ? failure.getCode().name() : e.getClass().getSimpleName();
-                log.error("[{}] Job 처리 중 에러 발생: {}", consumerName, job, e);
+                // Exception messages can quote submitted values (H2 does), so they stay out of the default log level.
+                log.error("[{}] Job 처리 실패: jobId={}, reason={}, at={}", consumerName, job.jobId(), reason,
+                        e.getStackTrace().length == 0 ? "unknown" : e.getStackTrace()[0]);
+                log.debug("[{}] Job 처리 실패 상세: jobId={}", consumerName, job.jobId(), e);
             }
 
             checkCancellation();
