@@ -18,8 +18,12 @@ local state = redis.call('HGET', KEYS[2], 'status')
 local function update(status)
     redis.call('HSET', KEYS[2], 'status', status, 'updatedAt', now)
 end
-local function member(key)
-    if not redis.call('LPOS', key, payload) then error('Job missing from expected queue') end
+local function member(key, rank)
+    if not redis.call('LPOS', key, payload, 'RANK', rank or 1) then error('Job missing from expected queue') end
+end
+-- Redis does not roll back a failed script, so read what later writes depend on first.
+local function required(field)
+    return redis.call('HGET', KEYS[2], field) or error('Job metadata is missing ' .. field)
 end
 if op == 'REGISTER' then
     check(KEYS[1], 'string')
@@ -43,7 +47,7 @@ elseif op == 'SUCCESS' then
     check(KEYS[4], 'list')
     if state ~= 'PROCESSING' then return -1 end
     member(KEYS[4])
-    local attempt = redis.call('HGET', KEYS[2], 'attempts')
+    local attempt = required('attempts')
     redis.call('LREM', KEYS[4], 1, payload)
     redis.call('DEL', KEYS[1])
     update('SUCCEEDED')
@@ -58,9 +62,9 @@ elseif op == 'FAIL' then
     check(KEYS[5], 'list')
     if state ~= 'PROCESSING' then return -1 end
     member(KEYS[4])
+    local attempt = required('attempts')
     redis.call('LPUSH', KEYS[5], payload)
     redis.call('LREM', KEYS[4], 1, payload)
-    local attempt = redis.call('HGET', KEYS[2], 'attempts')
     update('DLQ')
     redis.call('HSET', KEYS[2], 'lastFailure', ARGV[5], 'failedAt', now,
         'attempt.' .. attempt .. '.outcome', 'FAILED',
@@ -90,11 +94,11 @@ elseif op == 'RECOVER' then
     check(KEYS[4], 'list')
     if state ~= 'PROCESSING' and state ~= 'PENDING' then return -1 end
     member(KEYS[4])
+    local attempt = required('attempts')
     -- Append at the pop end so interrupted work precedes existing Pending jobs.
     redis.call('RPUSH', KEYS[3], payload)
     redis.call('LREM', KEYS[4], 1, payload)
     if state == 'PROCESSING' then
-        local attempt = redis.call('HGET', KEYS[2], 'attempts')
         redis.call('HSET', KEYS[2], 'attempt.' .. attempt .. '.outcome', 'INTERRUPTED',
             'attempt.' .. attempt .. '.finishedAt', now)
     end
@@ -104,11 +108,13 @@ elseif op == 'RECOVER' then
 elseif op == 'CLEANUP' then
     check(KEYS[5], 'list')
     if state == 'DLQ' and tonumber(redis.call('HGET', KEYS[2], 'expiresAt')) <= now then
-        member(KEYS[5])
+        -- The oldest failures are at the tail: searching from there keeps cleanup cheap on a long DLQ.
+        member(KEYS[5], -1)
+        local metadataExpiresAt = required('metadataExpiresAt')
         redis.call('DEL', KEYS[1])
-        redis.call('LREM', KEYS[5], 1, payload)
+        redis.call('LREM', KEYS[5], -1, payload)
         update('EXPIRED')
-        redis.call('ZADD', KEYS[7], redis.call('HGET', KEYS[2], 'metadataExpiresAt'), job.jobId)
+        redis.call('ZADD', KEYS[7], metadataExpiresAt, job.jobId)
         return 1
     elseif (state == 'EXPIRED' or state == 'SUCCEEDED')
             and tonumber(redis.call('HGET', KEYS[2], 'metadataExpiresAt')) <= now then
