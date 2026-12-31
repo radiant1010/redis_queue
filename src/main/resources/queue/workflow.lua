@@ -1,7 +1,7 @@
 -- 단일 Redis 인스턴스에서 작업 상태 전이를 원자적으로 수행한다.
 -- KEYS: data, metadata, pending, processing, dlq, job index, retention index, counters, lease
 -- ARGV: operation, payload JSON, now, data JSON(없으면 빈 문자열), error code, data TTL ms,
---       metadata TTL ms, 최대 수동 재처리 횟수, 락 소유자 ID, 재처리 가능 여부('true' 또는 'false')
+--       metadata TTL ms, 최대 수동 재처리 횟수, Lease 소유자 ID, 재처리 가능 여부('true' 또는 'false')
 local op, payload, now = ARGV[1], ARGV[2], tonumber(ARGV[3])
 local job = cjson.decode(payload)
 local function check(key, expected)
