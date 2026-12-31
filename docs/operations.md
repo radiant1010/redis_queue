@@ -227,7 +227,7 @@ docker compose down
 | 설정 | 기본값 |
 |---|---|
 | `REDIS_HOST` / `REDIS_PORT` | `localhost` / `6379` |
-| `QUEUE_DB_URL` | `jdbc:h2:file:./data/queue;DB_CLOSE_ON_EXIT=FALSE` |
+| `QUEUE_DB_URL` | `jdbc:h2:file:./data/queue;DB_CLOSE_ON_EXIT=FALSE;WRITE_DELAY=0` |
 | `QUEUE_DB_PASSWORD` | 빈 값. 로컬 데모 DB용 |
 | `QUEUE_OPS_TOKEN` | 빈 값: API 비활성화 |
 | `QUEUE_WEBHOOK_URL` | 빈 값: 외부 알림 비활성화 |
