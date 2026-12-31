@@ -11,6 +11,7 @@ import java.util.stream.Collectors;
 
 import com.test.redis.demo.queue.handler.JobHandler;
 import com.test.redis.demo.queue.handler.JobProcessingException;
+import com.test.redis.demo.queue.handler.JobProcessingException.Code;
 import com.test.redis.demo.queue.key.JobType;
 import com.test.redis.demo.queue.key.QueueType;
 import com.test.redis.demo.queue.payload.JobPayload;
@@ -173,39 +174,31 @@ public class QueueJobConsumer implements JobConsumer {
     private void dispatch(JobPayload job) {
         checkCancellation();
         long startedAt = System.nanoTime();
-        JobType jobType = job.jobType();
-        JobHandler handler = handlerMap.get(jobType);
-
-        if (handler != null) {
-            boolean success = false;
-            String reason = "HANDLER_RETURNED_FALSE";
-            try {
-                success = handler.process(job.jobId());
-            } catch (Exception e) {
-                if (Thread.currentThread().isInterrupted()) {
-                    throw new IllegalStateException("Job interrupted; preserved in Processing", e);
-                }
-                if (isRedisUnavailable(e)) throw e; // 작업 실패가 아니라 Redis 연결 오류이므로 재실행 대상으로 넘긴다.
-                reason = e instanceof JobProcessingException failure
-                        ? failure.getCode().name() : e.getClass().getSimpleName();
-                // 예외 메시지에 사용자 입력값이 포함될 수 있어 기본 로그 레벨에서는 제외한다.
-                log.error("[{}] Job 처리 실패: jobId={}, reason={}, at={}", consumerName, job.jobId(), reason,
-                        e.getStackTrace().length == 0 ? "unknown" : e.getStackTrace()[0]);
-                log.debug("[{}] Job 처리 실패 상세: jobId={}", consumerName, job.jobId(), e);
+        Exception failure = null;
+        try {
+            JobHandler handler = handlerMap.get(job.jobType());
+            if (handler == null) throw new JobProcessingException(Code.HANDLER_NOT_FOUND);
+            if (!handler.process(job.jobId())) throw new JobProcessingException(Code.HANDLER_RETURNED_FALSE);
+        } catch (Exception e) {
+            if (Thread.currentThread().isInterrupted()) {
+                throw new IllegalStateException("Job interrupted; preserved in Processing", e);
             }
+            if (isRedisUnavailable(e)) throw e; // 작업 실패가 아니라 Redis 연결 오류이므로 재실행 대상으로 넘긴다.
+            failure = e;
+            // 예외 메시지에 사용자 입력값이 포함될 수 있어 기본 로그 레벨에서는 제외한다.
+            log.error("[{}] Job 처리 실패: jobId={}, reason={}, retryable={}, at={}, jobType={}", consumerName, job.jobId(),
+                    JobProcessingException.reasonOf(e), JobProcessingException.isRetryable(e),
+                    e.getStackTrace().length == 0 ? "unknown" : e.getStackTrace()[0], job.jobType());
+            log.debug("[{}] Job 처리 실패 상세: jobId={}", consumerName, job.jobId(), e);
+        }
 
-            checkCancellation();
-            if (success) {
-                queueProvider.removeProcessingQueue(processingKey, job);
-                recordDuration("success", startedAt);
-            } else {
-                log.warn("[{}] Job 처리에 실패하여 DLQ로 이동합니다: {}", consumerName, job);
-                queueProvider.fail(job, reason);
-                recordDuration("failure", startedAt);
-            }
+        checkCancellation();
+        if (failure == null) {
+            queueProvider.removeProcessingQueue(processingKey, job);
+            recordDuration("success", startedAt);
         } else {
-            log.error("[{}] 올바른 {} Handler를 찾을 수 없습니다. DLQ로 이동합니다.", consumerName, jobType);
-            queueProvider.fail(job, "HANDLER_NOT_FOUND");
+            log.warn("[{}] Job 처리에 실패하여 DLQ로 이동합니다: {}", consumerName, job);
+            queueProvider.fail(job, JobProcessingException.reasonOf(failure), JobProcessingException.isRetryable(failure));
             recordDuration("failure", startedAt);
         }
     }

@@ -36,11 +36,12 @@ public class MockUserAddHandler implements JobHandler {
                 throw new IllegalStateException("CLIENT_INTERRUPTED", failure);
             }
             try {
-                notification.notifyFailure(jobId, failure.getClass().getSimpleName());
+                notification.notifyFailure(jobId, JobProcessingException.reasonOf(failure));
             } catch (Exception notificationFailure) {
                 log.error("Failure notification adapter failed for jobId={}", jobId, notificationFailure);
             }
-            throw new JobProcessingException(JobProcessingException.Code.CLIENT_CALL_FAILED);
+            // 새 예외로 감싸지 않아야 실패 코드와 실제 발생 위치가 로그에 남는다.
+            throw failure;
         }
     }
 }

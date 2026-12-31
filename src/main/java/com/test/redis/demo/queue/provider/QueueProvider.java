@@ -2,6 +2,7 @@ package com.test.redis.demo.queue.provider;
 
 import tools.jackson.core.JacksonException;
 import tools.jackson.databind.ObjectMapper;
+import com.test.redis.demo.queue.handler.JobProcessingException.Code;
 import com.test.redis.demo.queue.key.JobType;
 import com.test.redis.demo.queue.key.QueueType;
 import com.test.redis.demo.queue.operations.QueuePolicy;
@@ -95,11 +96,11 @@ public class QueueProvider {
     }
 
     public void moveToDlq(String processingKey, String dlqKey, JobPayload job) {
-        fail(job, "HANDLER_RETURNED_FALSE");
+        fail(job, Code.HANDLER_RETURNED_FALSE.name(), Code.HANDLER_RETURNED_FALSE.isRetryable());
     }
 
-    public void fail(JobPayload job, String reason) {
-        requireClaim(transition("FAIL", job, "", reason, System.currentTimeMillis()));
+    public void fail(JobPayload job, String reason, boolean retryable) {
+        requireClaim(transition("FAIL", job, "", reason, retryable, System.currentTimeMillis()));
     }
 
     public void recover(QueueType queue) {
@@ -170,12 +171,17 @@ public class QueueProvider {
     }
 
     private Long transition(String operation, JobPayload job, String data, String reason, long now) {
+        return transition(operation, job, data, reason, true, now);
+    }
+
+    private Long transition(String operation, JobPayload job, String data, String reason, boolean retryable, long now) {
         QueueType q = job.jobType().getQueueType();
         return redisTemplate.execute(WORKFLOW, List.of(dataKey(q, job.jobId()), metadataKey(job.jobId()),
                 q.getPendingKey(), q.getProcessingKey(), q.getDlqKey(), INDEX, RETENTION, COUNTERS, q.getLeaseKey()),
                 operation, toJson(job), Long.toString(now), data, reason,
                 Long.toString(policy.getDlqRetention().toMillis()),
-                Long.toString(policy.getMetadataRetention().toMillis()), Integer.toString(policy.getMaxAttempts()), owner);
+                Long.toString(policy.getMetadataRetention().toMillis()), Integer.toString(policy.getMaxAttempts()), owner,
+                Boolean.toString(retryable));
     }
 
     // 소유권을 잃은 경우 Consumer를 멈추지 않고 락과 Processing 상태를 다시 확인한다.
@@ -190,6 +196,7 @@ public class QueueProvider {
             case -2 -> "Job data retention deadline has passed";
             case -3 -> "Maximum attempts reached";
             case -4 -> "Staging data is missing";
+            case -6 -> "Permanent failure cannot be retried; fix the cause and submit a new job";
             default -> "Job state conflict or duplicate job ID";
         });
     }
