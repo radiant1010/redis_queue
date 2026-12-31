@@ -21,6 +21,7 @@ import io.lettuce.core.RedisCommandExecutionException;
 import io.lettuce.core.RedisException;
 import io.lettuce.core.RedisLoadingException;
 import io.lettuce.core.RedisReadOnlyException;
+import io.micrometer.core.instrument.Metrics;
 import lombok.extern.slf4j.Slf4j;
 
 @Slf4j
@@ -171,6 +172,7 @@ public class QueueJobConsumer implements JobConsumer {
 
     private void dispatch(JobPayload job) {
         checkCancellation();
+        long startedAt = System.nanoTime();
         JobType jobType = job.jobType();
         JobHandler handler = handlerMap.get(jobType);
 
@@ -195,13 +197,22 @@ public class QueueJobConsumer implements JobConsumer {
             checkCancellation();
             if (success) {
                 queueProvider.removeProcessingQueue(processingKey, job);
+                recordDuration("success", startedAt);
             } else {
                 log.warn("[{}] Job 처리에 실패하여 DLQ로 이동합니다: {}", consumerName, job);
                 queueProvider.fail(job, reason);
+                recordDuration("failure", startedAt);
             }
         } else {
             log.error("[{}] 올바른 {} Handler를 찾을 수 없습니다. DLQ로 이동합니다.", consumerName, jobType);
             queueProvider.fail(job, "HANDLER_NOT_FOUND");
+            recordDuration("failure", startedAt);
         }
+    }
+
+    private void recordDuration(String outcome, long startedAt) {
+        // Spring Boot adds its registries to the global one.
+        Metrics.timer("queue.job.duration", "queue", queueType.name(), "outcome", outcome)
+                .record(System.nanoTime() - startedAt, TimeUnit.NANOSECONDS);
     }
 }

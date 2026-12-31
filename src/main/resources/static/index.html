@@ -1,0 +1,221 @@
+<!DOCTYPE html>
+<html lang="ko">
+<head>
+<meta charset="UTF-8">
+<meta name="viewport" content="width=device-width, initial-scale=1">
+<meta name="color-scheme" content="light dark">
+<link rel="icon" href="data:,">
+<title>Redis 순차 작업 큐</title>
+<style>
+  :root {
+    --page: #f9f9f9; --surface: #ffffff; --ink: #191919; --ink-2: #666666; --line: rgba(11,11,11,.10);
+    --good: #0aac23; --warning: #fbb315; --critical: #dc3c3d; --idle: #9c9c9c;
+  }
+  @media (prefers-color-scheme: dark) {
+    :root { --page: #0b0b0b; --surface: #191919; --ink: #efefef; --ink-2: #9c9c9c; --line: rgba(255,255,255,.10); }
+  }
+  * { box-sizing: border-box; }
+  body { margin: 0; background: var(--page); color: var(--ink); font: 14px/1.5 system-ui, "Malgun Gothic", sans-serif; }
+  main { max-width: 1120px; margin: 0 auto; padding: 24px 16px 48px; }
+  header, form, .tiles { display: flex; flex-wrap: wrap; gap: 12px; align-items: end; }
+  header { align-items: center; justify-content: space-between; margin-bottom: 16px; }
+  h1 { font-size: 20px; margin: 0; }
+  h2 { font-size: 15px; margin: 0 0 8px; }
+  section { background: var(--surface); border: 1px solid var(--line); border-radius: 8px; padding: 16px; margin-top: 16px; overflow-x: auto; }
+  .tiles { align-items: stretch; margin-top: 16px; }
+  .tile { flex: 1 1 140px; background: var(--surface); border: 1px solid var(--line); border-radius: 8px; padding: 12px 16px; }
+  .tile span { color: var(--ink-2); display: block; }
+  .tile strong { font-size: 28px; font-weight: 600; line-height: 1.3; }
+  label { display: grid; gap: 4px; color: var(--ink-2); font-size: 12px; }
+  input, select, button { font: inherit; color: var(--ink); background: var(--page); border: 1px solid var(--ink-2); border-radius: 6px; padding: 6px 10px; }
+  button { cursor: pointer; }
+  button.primary { background: var(--ink); color: var(--surface); border-color: var(--ink); }
+  button:disabled { opacity: .5; cursor: default; }
+  :focus-visible { outline: 2px solid var(--ink); outline-offset: 2px; }
+  table { width: 100%; border-collapse: collapse; }
+  th { text-align: left; color: var(--ink-2); font-weight: 500; font-size: 12px; }
+  th, td { padding: 6px 12px 6px 0; border-top: 1px solid var(--line); white-space: nowrap; }
+  thead th { border-top: 0; }
+  td.num { font-variant-numeric: tabular-nums; }
+  code { font: 12px ui-monospace, Consolas, monospace; }
+  .state::before { content: "●"; margin-right: 6px; color: var(--idle); }
+  .state.good::before { color: var(--good); }
+  .state.busy::before { content: "▶"; color: var(--ink-2); }
+  .state.warning::before { content: "▲"; color: var(--warning); }
+  .state.critical::before { content: "✕"; color: var(--critical); }
+  #message { min-height: 1.5em; margin: 12px 0 0; }
+  .empty { color: var(--ink-2); }
+</style>
+</head>
+<body>
+<main>
+  <header>
+    <h1>Redis 순차 작업 큐</h1>
+    <label>운영 토큰 (QUEUE_OPS_TOKEN)
+      <input id="token" type="password" autocomplete="off" size="28">
+    </label>
+  </header>
+
+  <div class="tiles">
+    <div class="tile"><span>Consumer</span><strong id="consumer" class="state">-</strong></div>
+    <div class="tile"><span>대기</span><strong id="pending">-</strong></div>
+    <div class="tile"><span>처리 중</span><strong id="processing">-</strong></div>
+    <div class="tile"><span>DLQ</span><strong id="dlq">-</strong></div>
+    <div class="tile"><span>누적 성공</span><strong id="succeededAttempts">-</strong></div>
+    <div class="tile"><span>누적 실패</span><strong id="failedAttempts">-</strong></div>
+  </div>
+  <p id="message" role="status"></p>
+
+  <section>
+    <h2>작업 등록</h2>
+    <form id="submit">
+      <label>시나리오 (기본 Mock 모드 기준)
+        <select id="email">
+          <option value="success@example.invalid">바로 성공</option>
+          <option value="retry@example.invalid">호출 2회 실패 후 성공</option>
+          <option value="recover@example.invalid">DLQ로 이동, 재처리하면 성공</option>
+          <option value="fail@example.invalid">항상 실패</option>
+        </select>
+      </label>
+      <label>건수
+        <input id="count" type="number" min="1" max="100" value="1" required>
+      </label>
+      <button class="primary">등록</button>
+    </form>
+  </section>
+
+  <section>
+    <h2>DLQ</h2>
+    <table>
+      <thead><tr><th>작업 ID</th><th>실패 사유</th><th>실행 횟수</th><th>실패 시각</th><th>원문 만료</th><th></th></tr></thead>
+      <tbody id="dlqRows"></tbody>
+    </table>
+  </section>
+
+  <section>
+    <h2>최근 작업</h2>
+    <table>
+      <thead><tr><th>작업 ID</th><th>상태</th><th>실행 횟수</th><th>복구 횟수</th><th>등록</th><th>마지막 변경</th></tr></thead>
+      <tbody id="jobRows"></tbody>
+    </table>
+  </section>
+</main>
+
+<script>
+const $ = id => document.getElementById(id);
+const tone = {
+  RUNNING: "good", SUCCEEDED: "good", PROCESSING: "busy", STANDBY: "", PENDING: "",
+  RECONNECTING: "warning", EXPIRED: "warning", DLQ: "critical", FAILED: "critical"
+};
+const time = ms => ms ? new Date(Number(ms)).toLocaleString("sv-SE") : "-"; // 2026-12-31 14:25:54
+
+$("token").value = sessionStorage.getItem("token") ?? "";
+$("token").addEventListener("input", () => { sessionStorage.setItem("token", $("token").value); refresh(); });
+
+async function api(path, options = {}) {
+  const response = await fetch(path, {
+    ...options, headers: { ...options.headers, Authorization: "Bearer " + $("token").value }
+  });
+  if (response.ok) return response.json();
+  const body = await response.json().catch(() => ({}));
+  throw new Error({ 401: "토큰이 올바르지 않습니다.", 503: "운영 API가 꺼져 있거나 Redis에 연결할 수 없습니다." }[response.status]
+    ?? body.error ?? "요청 실패: " + response.status);
+}
+
+// Every value goes through textContent, so nothing returned by the API is parsed as HTML.
+function cell(row, value, className) {
+  const td = row.insertCell();
+  if (value instanceof Node) td.append(value); else td.textContent = value ?? "-";
+  if (className) td.className = className;
+}
+function code(text) { const element = document.createElement("code"); element.textContent = text; return element; }
+function state(text) {
+  const element = document.createElement("span");
+  element.className = "state " + (tone[text] ?? "");
+  element.textContent = text;
+  return element;
+}
+// Redraw only when the data changed, so a button is never replaced while it is being pressed.
+const drawn = {};
+function fill(id, items, columns, addRow) {
+  const data = JSON.stringify(items);
+  if (drawn[id] === data) return;
+  drawn[id] = data;
+  const rows = document.createElement("tbody");
+  rows.id = id;
+  for (const item of items) addRow(rows.insertRow(), item);
+  if (!items.length) {
+    const td = rows.insertRow().insertCell();
+    td.colSpan = columns;
+    td.className = "empty";
+    td.textContent = "없음";
+  }
+  $(id).replaceWith(rows);
+}
+
+async function retry(id, button) {
+  button.disabled = true;
+  try {
+    await api("/ops/jobs/" + encodeURIComponent(id) + "/retry", { method: "POST" });
+    show("재처리를 등록했습니다: " + id);
+  } catch (error) { show("재처리 거부: " + error.message); button.disabled = false; }
+  refresh();
+}
+
+let notice = "";
+function show(text) { notice = text; $("message").textContent = text; }
+
+let latest = 0;
+async function refresh() {
+  const request = ++latest;
+  if (!$("token").value) { $("message").textContent = "운영 토큰을 입력하면 상태를 조회합니다."; return; }
+  try {
+    const [summary, jobs, dlq] = await Promise.all([api("/ops/queues"), api("/ops/jobs?limit=20"), api("/ops/dlq?limit=20")]);
+    if (request !== latest) return;
+    const queue = summary.queues[0];
+    for (const key of ["pending", "processing", "dlq"]) $(key).textContent = queue[key].toLocaleString();
+    for (const key of ["succeededAttempts", "failedAttempts"]) $(key).textContent = summary[key].toLocaleString();
+    $("consumer").textContent = queue.consumerState;
+    $("consumer").className = "state " + (tone[queue.consumerState] ?? "");
+    fill("dlqRows", dlq, 6, (row, job) => {
+      const button = document.createElement("button");
+      button.textContent = "재처리";
+      button.setAttribute("aria-label", "재처리 " + job.jobId);
+      button.addEventListener("click", () => retry(job.jobId, button));
+      cell(row, code(job.jobId)); cell(row, job.lastFailure); cell(row, job.attempts, "num");
+      cell(row, time(job.failedAt), "num"); cell(row, time(job.expiresAt), "num"); cell(row, button);
+    });
+    fill("jobRows", jobs, 6, (row, job) => {
+      cell(row, code(job.jobId)); cell(row, state(job.status)); cell(row, job.attempts, "num");
+      cell(row, job.recoveries ?? "0", "num"); cell(row, time(job.createdAt), "num"); cell(row, time(job.updatedAt), "num");
+    });
+    $("message").textContent = notice;
+  } catch (error) {
+    if (request === latest) $("message").textContent = error.message;
+  }
+}
+
+$("submit").addEventListener("submit", async event => {
+  event.preventDefault();
+  const button = event.submitter;
+  const count = $("count").valueAsNumber;
+  button.disabled = true;
+  try {
+    for (let i = 1; i <= count; i++) {
+      await api("/ops/jobs/users", {
+        method: "POST",
+        headers: { "Content-Type": "application/json", "Idempotency-Key": crypto.randomUUID() },
+        body: JSON.stringify([{ email: $("email").value, displayName: "Dashboard " + i }])
+      });
+    }
+    show(count + "건을 등록했습니다.");
+  } catch (error) { show("등록 실패: " + error.message); }
+  button.disabled = false;
+  refresh();
+});
+
+refresh();
+setInterval(refresh, 1000);
+</script>
+</body>
+</html>

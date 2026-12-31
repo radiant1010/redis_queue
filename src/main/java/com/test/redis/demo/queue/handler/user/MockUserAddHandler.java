@@ -2,6 +2,7 @@ package com.test.redis.demo.queue.handler.user;
 
 import com.test.redis.demo.config.queue.StagingManageService;
 import com.test.redis.demo.queue.handler.JobHandler;
+import com.test.redis.demo.queue.handler.JobProcessingException;
 import com.test.redis.demo.queue.key.JobType;
 import com.test.redis.demo.user.dto.UserDTO;
 import lombok.RequiredArgsConstructor;
@@ -39,7 +40,7 @@ public class MockUserAddHandler implements JobHandler {
             } catch (Exception notificationFailure) {
                 log.error("Failure notification adapter failed for jobId={}", jobId, notificationFailure);
             }
-            return false;
+            throw new JobProcessingException(JobProcessingException.Code.CLIENT_CALL_FAILED);
         }
     }
 }

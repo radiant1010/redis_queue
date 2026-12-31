@@ -14,4 +14,8 @@ public class UserService {
     public String submitJob(List<UserDTO> users) {
         return userStagingService.processAndEnqueue(users);
     }
+
+    public String submitJob(List<UserDTO> users, String idempotencyKey) {
+        return userStagingService.processAndEnqueue(users, idempotencyKey);
+    }
 }

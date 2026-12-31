@@ -43,7 +43,7 @@ class MockQueueIntegrationTest {
             assertThat(log.split("\\[MOCK MAIL\\]", -1)).hasSize(2); // only exhausted job
             // Client retries do not dequeue/requeue the job or advance the next job.
             var dlq = provider.dlq(QueueType.USER, 0, 10).get(0);
-            assertThat(dlq).containsEntry("attempts", "1");
+            assertThat(dlq).containsEntry("attempts", "1").containsEntry("lastFailure", "CLIENT_CALL_FAILED");
         }
     }
 }

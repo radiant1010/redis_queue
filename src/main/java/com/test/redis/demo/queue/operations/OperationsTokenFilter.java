@@ -10,12 +10,20 @@ import org.springframework.web.filter.OncePerRequestFilter;
 import java.io.IOException;
 import java.nio.charset.StandardCharsets;
 import java.security.MessageDigest;
+import java.util.Set;
 
 @Component
 public class OperationsTokenFilter extends OncePerRequestFilter {
+    private static final Set<String> PUBLIC_PATHS = Set.of("/", "/index.html", "/actuator/health");
     private final String token;
 
     public OperationsTokenFilter(@Value("${queue.ops.token:}") String token) { this.token = token; }
+
+    // Exact paths only. The dashboard page holds no data, and health shows nothing but UP or DOWN.
+    @Override
+    protected boolean shouldNotFilter(HttpServletRequest request) {
+        return "GET".equals(request.getMethod()) && PUBLIC_PATHS.contains(request.getRequestURI());
+    }
 
     @Override
     protected void doFilterInternal(HttpServletRequest request, HttpServletResponse response, FilterChain chain)

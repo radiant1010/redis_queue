@@ -44,8 +44,9 @@ public class QueueOperationsController {
 
     @PostMapping("/jobs/users")
     @ResponseStatus(HttpStatus.ACCEPTED)
-    public Map<String, String> submit(@RequestBody List<UserDTO> users) {
-        return Map.of("jobId", userService.submitJob(users));
+    public Map<String, String> submit(@RequestBody List<UserDTO> users,
+                                      @RequestHeader(name = "Idempotency-Key", required = false) String idempotencyKey) {
+        return Map.of("jobId", userService.submitJob(users, idempotencyKey));
     }
 
     @PostMapping("/jobs/{id}/retry")

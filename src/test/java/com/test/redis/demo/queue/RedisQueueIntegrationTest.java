@@ -33,12 +33,16 @@ import java.util.concurrent.TimeUnit;
 import java.util.function.Function;
 import static org.assertj.core.api.Assertions.*;
 import static org.awaitility.Awaitility.await;
+import static org.springframework.test.web.servlet.request.MockMvcRequestBuilders.get;
+import static org.springframework.test.web.servlet.request.MockMvcRequestBuilders.post;
+import static org.springframework.test.web.servlet.result.MockMvcResultMatchers.status;
 
 @Testcontainers
 @org.junit.jupiter.api.extension.ExtendWith(org.springframework.boot.test.system.OutputCaptureExtension.class)
 @org.springframework.test.context.ActiveProfiles("database")
 @SpringBootTest(properties = {"queue.consumer.enabled=false", "queue.maintenance.enabled=false",
-        "spring.datasource.url=jdbc:h2:mem:queue-test;DB_CLOSE_DELAY=-1", "queue.ops.token=test-secret"})
+        "spring.datasource.url=jdbc:h2:mem:queue-test;DB_CLOSE_DELAY=-1", "queue.ops.token=test-secret",
+        "management.prometheus.metrics.export.enabled=true"})
 @org.springframework.boot.webmvc.test.autoconfigure.AutoConfigureMockMvc
 @DirtiesContext(classMode = DirtiesContext.ClassMode.AFTER_CLASS)
 class RedisQueueIntegrationTest {
@@ -59,6 +63,7 @@ class RedisQueueIntegrationTest {
     @Autowired StagingManageService<UserDTO> staging;
     @Autowired UserService users;
     @Autowired UserAddHandler userHandler;
+    @Autowired QueueJobConsumer applicationConsumer;
     @Autowired org.springframework.jdbc.core.JdbcTemplate jdbc;
     @Autowired com.test.redis.demo.user.service.UserWriter writer;
     @Autowired com.test.redis.demo.queue.operations.QueuePolicy policy;
@@ -568,6 +573,76 @@ class RedisQueueIntegrationTest {
         start(handler(ignored -> { throw new IllegalStateException("rejected private@example.com"); }));
         await().atMost(WAIT).untilAsserted(() -> assertDlq("throws"));
         assertThat(output.getAll()).contains("reason=IllegalStateException").doesNotContain("private@example.com");
+    }
+
+    @Test
+    void repeatedIdempotencyKeyReturnsTheFirstJob() throws Exception {
+        String body = "[{\"email\":\"once@example.com\",\"displayName\":\"Once\"}]";
+        String first = submit("order-1", body);
+        assertThat(submit("order-1", body)).isEqualTo(first);
+        assertThat(provider.getQueueSize(QUEUE.getPendingKey())).isEqualTo(1);
+
+        start(userHandler);
+        await().atMost(WAIT).untilAsserted(() -> assertThat(provider.metadata(first)).containsEntry("status", "SUCCEEDED"));
+        assertThat(submit("order-1", body)).isEqualTo(first);
+        assertThat(provider.metadata(first)).containsEntry("status", "SUCCEEDED").containsEntry("attempts", "1");
+    }
+
+    @Test
+    void idempotencyKeyNeverHidesDifferentData() throws Exception {
+        String first = submit("order-1", "[{\"email\":\"a@example.com\",\"displayName\":\"A\"}]");
+        assertThat(submit("order-1", "[{\"email\":\"b@example.com\",\"displayName\":\"B\"}]")).isNotEqualTo(first);
+        assertThat(submit("order-2", "[{\"email\":\"a@example.com\",\"displayName\":\"A\"}]")).isNotEqualTo(first);
+        assertThat(provider.getQueueSize(QUEUE.getPendingKey())).isEqualTo(3);
+        mvc.perform(post("/ops/jobs/users").header("Authorization", "Bearer test-secret").header("Idempotency-Key", "k".repeat(201))
+                .contentType("application/json").content("[{\"email\":\"a@example.com\",\"displayName\":\"A\"}]"))
+                .andExpect(status().isBadRequest());
+    }
+
+    private String submit(String idempotencyKey, String body) throws Exception {
+        String response = mvc.perform(post("/ops/jobs/users").header("Authorization", "Bearer test-secret")
+                        .header("Idempotency-Key", idempotencyKey).contentType("application/json").content(body))
+                .andExpect(status().isAccepted()).andReturn().getResponse().getContentAsString();
+        return mapper.readTree(response).get("jobId").asString();
+    }
+
+    @Test
+    void prometheusExposesQueueSizesAndJobDurationsBehindTheToken() throws Exception {
+        enqueue("fail", "ok");
+        start(handler(id -> id.equals("ok")));
+        await().atMost(WAIT).untilAsserted(() -> assertThat(provider.metadata("ok")).containsEntry("status", "SUCCEEDED"));
+        mvc.perform(get("/actuator/prometheus")).andExpect(status().isUnauthorized());
+        String metrics = mvc.perform(get("/actuator/prometheus").header("Authorization", "Bearer test-secret"))
+                .andExpect(status().isOk()).andReturn().getResponse().getContentAsString();
+        assertThat(metrics).contains("queue_size{queue=\"USER\",state=\"dlq\"} 1.0", "queue_size{queue=\"USER\",state=\"pending\"} 0.0")
+                .containsPattern("queue_job_duration_seconds_count\\{outcome=\"success\",queue=\"USER\"} [1-9]")
+                .containsPattern("queue_job_duration_seconds_count\\{outcome=\"failure\",queue=\"USER\"} [1-9]");
+    }
+
+    @Test
+    void healthIsPublicAndReportsAFailedConsumer() throws Exception {
+        assertThat(mvc.perform(get("/actuator/health")).andExpect(status().isOk())
+                .andReturn().getResponse().getContentAsString()).contains("UP").doesNotContain("USER");
+        redis.opsForList().leftPush(QUEUE.getProcessingKey(), "not-json");
+        try {
+            applicationConsumer.start();
+            applicationConsumer.consume();
+            mvc.perform(get("/actuator/health")).andExpect(status().isServiceUnavailable());
+        } finally {
+            applicationConsumer.start();
+            applicationConsumer.stop();
+        }
+    }
+
+    @Test
+    void dashboardPageIsPublicButItsDataIsNot() throws Exception {
+        String page = mvc.perform(get("/index.html")).andExpect(status().isOk()).andReturn().getResponse()
+                .getContentAsString(java.nio.charset.StandardCharsets.UTF_8);
+        assertThat(page).contains("/ops/queues").doesNotContain("test-secret", "innerHTML");
+        mvc.perform(get("/")).andExpect(status().isOk());
+        mvc.perform(get("/ops/queues")).andExpect(status().isUnauthorized());
+        mvc.perform(get("/ops/../index.html")).andExpect(status().isUnauthorized());
+        mvc.perform(post("/")).andExpect(status().isUnauthorized());
     }
 
     @Test
