@@ -23,7 +23,7 @@
 
 | 선택지 | 장점 | 이 문제에서 고르지 않은 이유 |
 |---|---|---|
-| **Redis List + Lua** (선택) | 기존 Redis 인프라를 그대로 쓰고, 상태 전이를 한 번에 원자적으로 처리 | - |
+| **Redis List + Lua** (선택) | 기존 Redis 인프라를 그대로 쓰고, 상태 변경(State Transition)을 한 번에 원자적으로 처리 | - |
 | Redis Streams | Consumer Group, 미확인 메시지 추적 | 그룹 내 Consumer를 늘리면 순서가 깨져 결국 Consumer를 하나로 제한해야 함 |
 | RabbitMQ | 재시도, DLQ, ACK 내장 | 순차 큐 하나를 위해 별도 브로커를 새로 운영해야 함 |
 | Kafka | 파티션 키 단위 순서 보장과 수평 확장 | 처리량이 병목이 아니고 브로커 운영 비용이 가장 큼 |
@@ -45,7 +45,7 @@ flowchart LR
 
 ### 1. 상태 변경은 Lua 한 번으로, 검증은 쓰기 전에
 
-작업의 상태가 전이될 때 목록, 메타데이터, 작업 데이터(Staging), 만료 예약, 집계가 함께 바뀝니다. 여러 명령으로 나눠 호출하면 중간 장애 시 상태가 어긋나므로 [workflow.lua](src/main/resources/queue/workflow.lua) 한 번의 실행으로 처리합니다.
+작업의 상태가 변경될 때 목록, 메타데이터, 작업 데이터(Staging), 만료 예약, 집계가 함께 바뀝니다. 여러 명령으로 나눠 호출하면 중간 장애 시 상태가 어긋나므로 [workflow.lua](src/main/resources/queue/workflow.lua) 한 번의 실행으로 처리합니다.
 
 Redis Lua 스크립트는 실행 중 오류가 나도 이전 쓰기를 자동 롤백하지 않습니다. 그래서 키 타입, 현재 상태, 작업이 있어야 할 큐에 있는지, 이후 쓰기에 필요한 필드까지 먼저 검증하고 어긋나면 아무것도 쓰지 않고 중단합니다.
 
@@ -53,7 +53,7 @@ Redis Lua 스크립트는 실행 중 오류가 나도 이전 쓰기를 자동 �
 
 롤링 배포 중에는 서버를 한 대만 운영해도 잠시 두 대가 동시에 뜹니다. [QueueJobConsumer](src/main/java/com/test/redis/demo/queue/consumer/QueueJobConsumer.java)는 Redis Lease(만료 시간이 있는 소유권 락)를 확보한 인스턴스에서만 작업을 가져오고, 나머지는 `STANDBY`로 대기합니다.
 
-Lease만으로는 GC 정지 등으로 지연된 인스턴스의 뒤늦은 완료 처리를 막을 수 없습니다. 그래서 상태 전이를 수행하는 Lua 안에서 Lease 소유자를 다시 확인하고, Lease를 잃은 인스턴스의 요청은 거부합니다.
+Lease만으로는 GC 정지 등으로 지연된 인스턴스의 뒤늦은 완료 처리를 막을 수 없습니다. 그래서 상태 변경을 수행하는 Lua 안에서 Lease 소유자를 다시 확인하고, Lease를 잃은 인스턴스의 요청은 거부합니다.
 
 ### 3. Redis보다 먼저 멈추는 종료 순서
 

@@ -1,4 +1,4 @@
--- 단일 Redis 인스턴스에서 작업 상태 전이를 원자적으로 수행한다.
+-- 단일 Redis 인스턴스에서 작업 상태 변경(State Transition)을 원자적으로 수행한다.
 -- KEYS: data, metadata, pending, processing, dlq, job index, retention index, counters, lease
 -- ARGV: operation, payload JSON, now, data JSON(없으면 빈 문자열), error code, data TTL ms,
 --       metadata TTL ms, 최대 수동 재처리 횟수, 락 소유자 ID
