@@ -44,7 +44,10 @@
   .state.warning::before { content: "▲"; color: var(--warning); }
   .state.critical::before { content: "✕"; color: var(--critical); }
   #message { min-height: 1.5em; margin: 12px 0 0; }
-  .empty { color: var(--ink-2); }
+  .empty, .note { color: var(--ink-2); }
+  .note { margin: 0 0 12px; }
+  .demo { border: 2px dashed var(--warning); }
+  .pager { display: flex; gap: 12px; align-items: center; justify-content: flex-end; margin-top: 12px; }
 </style>
 </head>
 <body>
@@ -66,15 +69,17 @@
   </div>
   <p id="message" role="status"></p>
 
-  <section>
-    <h2>작업 등록</h2>
+  <section class="demo">
+    <h2>작업 등록 (로컬 시연용)</h2>
+    <p class="note">실제 운영 입력 화면이 아닙니다. 정해진 Mock 시나리오로 큐 동작을 확인하는 테스트용 폼입니다.</p>
     <form id="submit">
       <label>시나리오 (기본 Mock 모드 기준)
         <select id="email">
           <option value="success@example.invalid">바로 성공</option>
           <option value="retry@example.invalid">호출 2회 실패 후 성공</option>
-          <option value="recover@example.invalid">DLQ로 이동, 재처리하면 성공</option>
-          <option value="fail@example.invalid">항상 실패</option>
+          <option value="recover@example.invalid">일시 실패 (타임아웃), 재처리하면 성공</option>
+          <option value="fail@example.invalid">일시 실패 (5xx), 재처리해도 계속 실패</option>
+          <option value="reject@example.invalid">영구 실패 (4xx), 재처리 불가</option>
         </select>
       </label>
       <label>건수
@@ -87,17 +92,27 @@
   <section>
     <h2>DLQ</h2>
     <table>
-      <thead><tr><th>작업 ID</th><th>실패 사유</th><th>실행 횟수</th><th>실패 시각</th><th>원문 만료</th><th></th></tr></thead>
+      <thead><tr><th>작업 ID</th><th>실패 코드</th><th>재처리</th><th>실행 횟수</th><th>실패 시각</th><th>원문 만료</th><th></th></tr></thead>
       <tbody id="dlqRows"></tbody>
     </table>
+    <nav class="pager" aria-label="DLQ 페이지">
+      <button type="button" id="dlqPrev" disabled>이전</button>
+      <span id="dlqPage">1쪽</span>
+      <button type="button" id="dlqNext" disabled>다음</button>
+    </nav>
   </section>
 
   <section>
     <h2>최근 작업</h2>
     <table>
       <thead><tr><th>작업 ID</th><th>상태</th><th>실행 횟수</th><th>복구 횟수</th><th>등록</th><th>마지막 변경</th></tr></thead>
-      <tbody id="jobRows"></tbody>
+      <tbody id="jobsRows"></tbody>
     </table>
+    <nav class="pager" aria-label="최근 작업 페이지">
+      <button type="button" id="jobsPrev" disabled>이전</button>
+      <span id="jobsPage">1쪽</span>
+      <button type="button" id="jobsNext" disabled>다음</button>
+    </nav>
   </section>
 </main>
 
@@ -129,9 +144,9 @@ function cell(row, value, className) {
   if (className) td.className = className;
 }
 function code(text) { const element = document.createElement("code"); element.textContent = text; return element; }
-function state(text) {
+function state(text, className = tone[text] ?? "") {
   const element = document.createElement("span");
-  element.className = "state " + (tone[text] ?? "");
+  element.className = "state " + className;
   element.textContent = text;
   return element;
 }
@@ -153,6 +168,21 @@ function fill(id, items, columns, addRow) {
   $(id).replaceWith(rows);
 }
 
+const PAGE_SIZE = 20;
+const offsets = { dlq: 0, jobs: 0 };
+for (const list of Object.keys(offsets)) {
+  $(list + "Prev").addEventListener("click", () => { offsets[list] = Math.max(0, offsets[list] - PAGE_SIZE); refresh(); });
+  $(list + "Next").addEventListener("click", () => { offsets[list] += PAGE_SIZE; refresh(); });
+}
+// 한 건을 더 조회해 다음 페이지가 있는지 확인한다.
+const page = list => api("/ops/" + list + "?offset=" + offsets[list] + "&limit=" + (PAGE_SIZE + 1));
+function fillPage(list, items, columns, addRow) {
+  fill(list + "Rows", items.slice(0, PAGE_SIZE), columns, addRow);
+  $(list + "Page").textContent = offsets[list] / PAGE_SIZE + 1 + "쪽";
+  $(list + "Prev").disabled = offsets[list] === 0;
+  $(list + "Next").disabled = items.length <= PAGE_SIZE;
+}
+
 async function retry(id, button) {
   button.disabled = true;
   try {
@@ -170,22 +200,31 @@ async function refresh() {
   const request = ++latest;
   if (!$("token").value) { $("message").textContent = "운영 토큰을 입력하면 상태를 조회합니다."; return; }
   try {
-    const [summary, jobs, dlq] = await Promise.all([api("/ops/queues"), api("/ops/jobs?limit=20"), api("/ops/dlq?limit=20")]);
+    const [summary, jobs, dlq] = await Promise.all([api("/ops/queues"), page("jobs"), page("dlq")]);
     if (request !== latest) return;
+    // 재처리나 만료로 현재 페이지가 비면 앞 페이지로 돌아간다.
+    for (const [list, items] of [["jobs", jobs], ["dlq", dlq]]) {
+      if (!items.length && offsets[list]) { offsets[list] -= PAGE_SIZE; return refresh(); }
+    }
     const queue = summary.queues[0];
     for (const key of ["pending", "processing", "dlq"]) $(key).textContent = queue[key].toLocaleString();
     for (const key of ["succeededAttempts", "failedAttempts"]) $(key).textContent = summary[key].toLocaleString();
     $("consumer").textContent = queue.consumerState;
     $("consumer").className = "state " + (tone[queue.consumerState] ?? "");
-    fill("dlqRows", dlq, 6, (row, job) => {
+    fillPage("dlq", dlq, 7, (row, job) => {
+      const permanent = job.retryable === "false";
       const button = document.createElement("button");
+      button.disabled = permanent;
+      if (permanent) button.title = "데이터나 코드를 고친 뒤 새 작업으로 등록하세요.";
       button.textContent = "재처리";
       button.setAttribute("aria-label", "재처리 " + job.jobId);
       button.addEventListener("click", () => retry(job.jobId, button));
-      cell(row, code(job.jobId)); cell(row, job.lastFailure); cell(row, job.attempts, "num");
+      cell(row, code(job.jobId)); cell(row, job.lastFailure);
+      cell(row, permanent ? state("불가 (영구 실패)", "critical") : state("가능", "warning"));
+      cell(row, job.attempts, "num");
       cell(row, time(job.failedAt), "num"); cell(row, time(job.expiresAt), "num"); cell(row, button);
     });
-    fill("jobRows", jobs, 6, (row, job) => {
+    fillPage("jobs", jobs, 6, (row, job) => {
       cell(row, code(job.jobId)); cell(row, state(job.status)); cell(row, job.attempts, "num");
       cell(row, job.recoveries ?? "0", "num"); cell(row, time(job.createdAt), "num"); cell(row, time(job.updatedAt), "num");
     });

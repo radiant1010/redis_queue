@@ -32,7 +32,12 @@ bash ./gradlew bootRun --args='--spring.profiles.active=demo'
 | `retry@example.invalid` | 2회 실패 후 3번째 호출 성공 | SUCCEEDED |
 | `fail@example.invalid` | 3회 모두 실패, 최종 실패 알림 로그 | DLQ |
 
-대시보드에서 고를 수 있는 `recover@example.invalid`는 첫 실행에서 DLQ로 가고, 수동 재처리하면 성공합니다. 재처리 흐름을 시연할 때 사용합니다.
+대시보드에서는 재처리 흐름을 시연하는 시나리오 2개를 더 고를 수 있습니다.
+
+| 예제 데이터의 email | 실패 코드 | 재처리 |
+|---|---|---|
+| `recover@example.invalid` | `UPSTREAM_TIMEOUT` | 가능, 재처리하면 성공 |
+| `reject@example.invalid` | `UPSTREAM_4XX` | 불가, 호출도 재시도하지 않음 |
 
 ```text
 [MOCK CALL] jobId=..., attempt=1/3
@@ -56,7 +61,9 @@ bash ./gradlew bootRun --args='--spring.profiles.active=demo'
 
 기본 Mock Bean을 실제 어댑터 Bean으로 교체하면 됩니다. WebClient 구현은 `subscribe()`만 호출하고 성공을 반환하지 말고, **재시도를 포함한 최종 결과를 Handler에 전달**해야 합니다. 작업 복구와 재처리 시 같은 `jobId`를 전달하며, 중복 반영 방지는 실제 작업을 수행하는 서비스에서 처리해야 합니다.
 
-Mock은 호출 흐름을 보여주는 예제이므로 실제 HTTP 상태 코드별 재시도 정책이나 원격 서비스의 멱등성을 구현하지는 않습니다. 종료로 인한 interrupt는 최종 실패 메일 대상으로 취급하지 않고 Processing에 남겨 복구합니다. 알림 어댑터가 예외를 던져도 작업은 DLQ로 이동합니다. 실제 메일의 전달 보장과 발송 재시도는 연결하는 메일 서비스의 책임입니다.
+최종 실패는 `UPSTREAM_TIMEOUT`, `UPSTREAM_5XX`, `UPSTREAM_4XX` 중 하나의 `JobProcessingException`으로 던져야 재처리 가능 여부가 올바르게 기록됩니다.
+
+Mock은 호출 흐름을 보여주는 예제이므로 실제 HTTP 호출이나 원격 서비스의 멱등성을 구현하지는 않습니다. 종료로 인한 interrupt는 최종 실패 메일 대상으로 취급하지 않고 Processing에 남겨 복구합니다. 알림 어댑터가 예외를 던져도 작업은 DLQ로 이동합니다. 실제 메일의 전달 보장과 발송 재시도는 연결하는 메일 서비스의 책임입니다.
 
 ## Graceful Shutdown
 
@@ -77,7 +84,7 @@ Mock은 호출 흐름을 보여주는 예제이므로 실제 HTTP 상태 코드�
 | Redis `queue:processing:user-jobs` | 가져왔지만 완료 확인되지 않은 작업 List |
 | Redis `queue:dlq:user-jobs` | 실패한 작업 명세 List |
 | Redis `queue:lease:user-jobs` | 작업을 소비할 수 있는 인스턴스의 ID (TTL 15초, 5초마다 갱신) |
-| Redis `queue:job:<jobId>` | 상태, 시도 횟수, 실패 코드, 시도별 이력, 보존 기한 Hash |
+| Redis `queue:job:<jobId>` | 상태, 시도 횟수, 실패 코드, 재처리 가능 여부, 시도별 이력, 보존 기한 Hash |
 | Redis `queue:jobs`, `queue:retention` | 조회와 만료 처리를 위한 Sorted Set |
 | Redis `queue:counters` | 성공 및 실패 처리 횟수 |
 | DB `processed_job` | `jobId` 고유 키와 처리 시각 (자동 삭제하지 않음) |
@@ -124,17 +131,44 @@ DB 커밋은 프로세스가 강제 종료돼도 남아 있어야 합니다. H2�
 
 ## DLQ 조회와 재처리
 
-실패 시 작업 데이터는 보존하고 실패 코드, 마지막 실패 시각, 실행 횟수, 시도별 결과를 기록합니다. 예를 들어 `MISSING_STAGING`, `INVALID_USER`, `CLIENT_CALL_FAILED`, `HANDLER_NOT_FOUND`, `HANDLER_RETURNED_FALSE` 또는 예외 클래스 이름을 확인할 수 있습니다. 메타데이터와 알림에는 제출한 사용자 값을 넣지 않습니다.
+실패 시 작업 데이터는 보존하고 `queue:job:<jobId>`에 마지막 실패 코드(`lastFailure`), 재처리 가능 여부(`retryable`), 시도별 실패 코드(`attempt.N.error`)를 기록합니다. 메타데이터와 알림에는 제출한 사용자 값을 넣지 않습니다.
+
+| 실패 코드 | `retryable` | 의미와 조치 |
+|---|---|---|
+| `UPSTREAM_TIMEOUT` | `true` | 연동 대상 응답 지연. 복구를 확인한 뒤 재처리 |
+| `UPSTREAM_5XX` | `true` | 연동 대상 서버 오류. 복구를 확인한 뒤 재처리 |
+| `HANDLER_RETURNED_FALSE` | `true` | Handler가 사유 없이 실패를 반환. 로그 확인 후 재처리 |
+| 예외 클래스 이름 | `true` | 분류되지 않은 예외. 로그의 발생 위치를 확인한 뒤 재처리 |
+| `UPSTREAM_4XX` | `false` | 연동 대상이 요청을 거부. 요청 데이터나 연동 코드 수정 |
+| `INVALID_USER` | `false` | 사용자 데이터 형식 오류. 데이터 수정 |
+| `EMPTY_DATA` | `false` | 작업 데이터가 빈 목록. 등록하는 쪽 수정 |
+| `MISSING_STAGING` | `false` | 작업 데이터가 없음. 원본에서 다시 등록 |
+| `HANDLER_NOT_FOUND` | `false` | 작업 유형의 Handler가 없음. 배포 버전과 Bean 등록 확인 |
+
+영구 실패(`retryable=false`)는 원인을 고친 뒤 새 작업으로 등록합니다. 같은 본문을 다시 등록할 때는 새 `Idempotency-Key`를 써야 합니다. 이전 키를 쓰면 실패한 기존 `jobId`가 반환됩니다.
+
+로그는 `jobId`로 검색합니다. 예외 메시지에는 입력값이 섞일 수 있어 `DEBUG` 레벨에서만 남깁니다.
+
+```text
+ERROR ... Job 처리 실패: jobId=..., reason=INVALID_USER, retryable=false, at=...UserWriter.insertOnce(UserWriter.java:35), jobType=USER_ADD
+```
 
 수동 재처리는 다음 조건을 모두 만족해야 합니다.
 
 - 현재 상태가 `DLQ`
+- `retryable`이 `false`가 아님 (이 필드가 없는 이전 버전의 실패 작업은 재처리 가능)
 - 작업 데이터 보존 기한이 지나지 않았고 Staging 데이터가 존재
 - 현재 실행 횟수가 `queue.policy.max-attempts` 미만 (기본 3)
 
-성공하면 같은 `jobId`를 Pending에 한 번만 등록하고 기존 만료 예약을 취소합니다. 중복 재처리 요청, 만료된 작업, 횟수 초과는 `409 Conflict`입니다. 재처리 작업은 Pending의 기존 작업 뒤에 배치합니다. 이미 지나간 실패 작업의 원래 순서를 복원하지는 않습니다.
+성공하면 같은 `jobId`를 Pending에 한 번만 등록하고 기존 만료 예약을 취소합니다. 영구 실패, 중복 재처리 요청, 만료된 작업, 횟수 초과는 `409 Conflict`입니다. 재처리 작업은 Pending의 기존 작업 뒤에 배치합니다. 이미 지나간 실패 작업의 원래 순서를 복원하지는 않습니다.
 
 장애 복구 실행도 `attempts`에 기록합니다. Processing 복구는 수동 재처리 한도와 별개로 수행하므로, DB 커밋 뒤 중단된 작업도 처리 이력을 확인할 수 있습니다. 자동 DLQ 재시도와 백오프는 제공하지 않습니다.
+
+### 대시보드
+
+- 최근 작업과 DLQ는 20건씩 표시하며 `이전`, `다음` 버튼으로 이동합니다.
+- DLQ의 재처리 열에서 가능 여부를 확인합니다. 영구 실패 작업은 재처리 버튼이 비활성화됩니다.
+- 작업 등록 폼은 Mock 시나리오를 실행하는 로컬 시연용입니다. 실제 작업은 `POST /ops/jobs/users`로 등록합니다.
 
 ## 모니터링과 Webhook
 
@@ -230,10 +264,10 @@ Invoke-RestMethod -Uri http://localhost:8080/ops/queues -Headers $headers
 Invoke-RestMethod -Uri 'http://localhost:8080/ops/dlq?limit=20' -Headers $headers
 ```
 
-실패를 재현하려면 이메일 형식이 잘못된 데이터를 제출할 수 있습니다. `INVALID_USER`로 DLQ에 남습니다. 원인이 그대로인 작업을 재처리하면 다시 실패하는 것이 정상입니다.
+실패를 재현하려면 이메일 형식이 잘못된 데이터를 제출할 수 있습니다. `INVALID_USER`로 DLQ에 남으며, 영구 실패이므로 재처리 요청은 `409`로 거부됩니다.
 
 ```powershell
-# DLQ 작업의 jobId를 넣고 원인을 해결한 뒤 실행
+# retryable=true인 DLQ 작업의 jobId를 넣고 연동 대상이 복구된 뒤 실행
 Invoke-RestMethod -Method Post -Uri 'http://localhost:8080/ops/jobs/JOB_ID/retry' -Headers $headers
 ```
 
@@ -305,6 +339,7 @@ bash ./gradlew clean build
 - 같은 `Idempotency-Key`의 중복 등록 방지
 - 실패 로그에 제출한 사용자 값이 남지 않음
 - DLQ 원인, 이력, 시도 횟수, 재처리 중복 요청과 횟수 제한
+- 영구 실패의 재처리 거부(`409`)와 일시 실패의 재처리 후 완료
 - DLQ 작업 데이터 만료와 메타데이터 만료, 활성 작업과 DB 처리 이력 보존
 - 운영 API 인증, 조회, 등록, 재처리 상태 코드
 - 실제 HTTP Webhook 수신, 중복 억제, 실패 후 재전송, 알림 실패 중에도 작업 처리
@@ -320,7 +355,7 @@ DB 및 운영 기능에 더해 기본 Mock 데모의 호출 재시도와 최종 
 
 - standalone Redis 전용이며 Redis Cluster는 지원하지 않습니다. 인스턴스를 여러 개 띄워도 큐마다 하나만 처리하는 Active-Standby 구조라 처리량은 늘지 않습니다.
 - Handler 실행 시간 제한이 없습니다. 끝나지 않는 Handler는 뒤의 작업을 모두 막으며, 기본 5분 뒤 지연 알림만 보냅니다. 연동 호출에 제한 시간을 두어야 합니다.
-- `database` 프로필의 Handler는 일시적인 DB 오류도 재시도하지 않고 DLQ로 보냅니다.
+- `database` 프로필의 Handler는 일시적인 DB 오류도 자동 재시도하지 않고 DLQ로 보냅니다. 예외 클래스 이름으로 기록되며 수동 재처리할 수 있습니다.
 - 등록 건수와 큐 길이에 상한이 없습니다.
 - 실패 작업을 DLQ로 보낸 뒤 다음 작업은 진행합니다. 선행 작업 성공 여부에 따라 후속 작업을 중단하는 구조는 아닙니다.
 - 앱 종료 시 다음 반복의 작업 획득을 멈춥니다. 이미 진행 중인 5초 blocking poll이 반환한 작업은 처리할 수 있습니다. 기본 45초 대기 후 취소와 interrupt를 요청하고 5초 정리를 기다립니다. 취소를 무시하는 Handler의 강제 종료는 보장하지 않습니다.

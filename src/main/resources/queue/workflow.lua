@@ -1,7 +1,7 @@
 -- 단일 Redis 인스턴스에서 작업 상태 전이를 원자적으로 수행한다.
 -- KEYS: data, metadata, pending, processing, dlq, job index, retention index, counters, lease
 -- ARGV: operation, payload JSON, now, data JSON(없으면 빈 문자열), error code, data TTL ms,
---       metadata TTL ms, 최대 수동 재처리 횟수, 락 소유자 ID
+--       metadata TTL ms, 최대 수동 재처리 횟수, Lease 소유자 ID, 재처리 가능 여부('true' 또는 'false')
 local op, payload, now = ARGV[1], ARGV[2], tonumber(ARGV[3])
 local job = cjson.decode(payload)
 local function check(key, expected)
@@ -75,7 +75,7 @@ elseif op == 'FAIL' then
     redis.call('LPUSH', KEYS[5], payload)
     redis.call('LREM', KEYS[4], 1, payload)
     update('DLQ')
-    redis.call('HSET', KEYS[2], 'lastFailure', ARGV[5], 'failedAt', now,
+    redis.call('HSET', KEYS[2], 'lastFailure', ARGV[5], 'retryable', ARGV[10], 'failedAt', now,
         'attempt.' .. attempt .. '.outcome', 'FAILED',
         'attempt.' .. attempt .. '.error', ARGV[5],
         'attempt.' .. attempt .. '.finishedAt', now,
@@ -88,6 +88,8 @@ elseif op == 'RETRY' then
     check(KEYS[3], 'list')
     check(KEYS[5], 'list')
     if state ~= 'DLQ' then return -1 end
+    -- 영구 실패만 거부한다. retryable 필드가 없는 이전 작업은 재처리할 수 있다.
+    if redis.call('HGET', KEYS[2], 'retryable') == 'false' then return -6 end
     if tonumber(redis.call('HGET', KEYS[2], 'expiresAt')) <= now then return -2 end
     if tonumber(redis.call('HGET', KEYS[2], 'attempts')) >= tonumber(ARGV[8]) then return -3 end
     if redis.call('EXISTS', KEYS[1]) == 0 then return -4 end

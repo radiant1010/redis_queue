@@ -5,6 +5,7 @@ import com.test.redis.demo.config.queue.StagingManageService;
 import com.test.redis.demo.queue.consumer.QueueJobConsumer;
 import com.test.redis.demo.queue.consumer.executor.JobConsumerExecutor;
 import com.test.redis.demo.queue.handler.JobHandler;
+import com.test.redis.demo.queue.handler.JobProcessingException;
 import com.test.redis.demo.queue.handler.user.UserAddHandler;
 import com.test.redis.demo.queue.key.JobType;
 import com.test.redis.demo.queue.key.QueueType;
@@ -72,7 +73,7 @@ class RedisQueueIntegrationTest {
 
     @BeforeEach
     void clearQueues() {
-        // This Redis instance belongs exclusively to this Testcontainers test class.
+        // 이 테스트 클래스만 사용하는 Testcontainers Redis다.
         try (var connection = redis.getConnectionFactory().getConnection()) {
             connection.serverCommands().flushDb();
         }
@@ -211,7 +212,7 @@ class RedisQueueIntegrationTest {
             first.getBean(QueueProvider.class).acquireLease(QUEUE);
             first.getBean(QueueProvider.class).dequeueAndMoveToProcessing(QUEUE.getPendingKey(), QUEUE.getProcessingKey(), Duration.ofSeconds(1)).orElseThrow();
             assertThat(first.getBean(UserAddHandler.class).process(id)).isTrue();
-            // Simulate termination after DB commit, before the Redis SUCCESS transition.
+            // DB 커밋 후 Redis 완료 처리 전에 종료된 상황을 재현한다.
             assertThat(provider.getQueueSize(QUEUE.getProcessingKey())).isEqualTo(1);
         }
         try (var restarted = databaseContext(url, true)) {
@@ -237,8 +238,8 @@ class RedisQueueIntegrationTest {
     void manualRetryPreservesIdAndHistoryAndCleansUpOnlyAfterSuccess() {
         String id = users.submitJob(List.of(new UserDTO("retry@example.com", "Retry")));
         JobPayload job = claim();
-        provider.fail(job, "TRANSIENT_FAILURE");
-        assertThat(provider.metadata(id)).containsEntry("attempt.1.error", "TRANSIENT_FAILURE");
+        provider.fail(job, "UPSTREAM_5XX", true);
+        assertThat(provider.metadata(id)).containsEntry("attempt.1.error", "UPSTREAM_5XX");
         provider.retry(id);
         assertThat(provider.metadata(id)).containsEntry("status", "PENDING").doesNotContainKey("expiresAt");
         assertThat(provider.getQueueSize(QUEUE.getDlqKey())).isZero();
@@ -252,10 +253,79 @@ class RedisQueueIntegrationTest {
     }
 
     @Test
+    void permanentFailureRejectsManualRetryWithoutChangingAnything() throws Exception {
+        String id = users.submitJob(List.of(new UserDTO("invalid", "Bad")));
+        start(userHandler);
+        await().atMost(WAIT).untilAsserted(() -> assertDlq(id));
+        var before = provider.metadata(id);
+        assertThat(before).containsEntry("lastFailure", "INVALID_USER").containsEntry("attempt.1.error", "INVALID_USER")
+                .containsEntry("retryable", "false");
+
+        String body = mvc.perform(post("/ops/jobs/" + id + "/retry").header("Authorization", "Bearer test-secret"))
+                .andExpect(status().isConflict()).andReturn().getResponse().getContentAsString();
+        assertThat(body).contains("Permanent failure");
+        assertThat(provider.metadata(id)).isEqualTo(before);
+        assertDlq(id);
+        assertThat(provider.getQueueSize(QUEUE.getPendingKey())).isZero();
+        assertThat(staging.getStagedData(id)).isNotNull();
+    }
+
+    @Test
+    void transientFailureCompletesAfterManualRetry() throws Exception {
+        String id = users.submitJob(List.of(new UserDTO("retry@example.com", "Retry")));
+        var calls = new java.util.concurrent.atomic.AtomicInteger();
+        start(handler(jobId -> {
+            if (calls.incrementAndGet() == 1) throw new JobProcessingException(JobProcessingException.Code.UPSTREAM_TIMEOUT);
+            return userHandler.process(jobId);
+        }));
+        await().atMost(WAIT).untilAsserted(() -> assertDlq(id));
+        assertThat(provider.metadata(id)).containsEntry("lastFailure", "UPSTREAM_TIMEOUT").containsEntry("retryable", "true");
+
+        mvc.perform(post("/ops/jobs/" + id + "/retry").header("Authorization", "Bearer test-secret"))
+                .andExpect(status().isAccepted());
+        await().atMost(WAIT).untilAsserted(() -> assertThat(provider.metadata(id)).containsEntry("status", "SUCCEEDED"));
+        assertThat(provider.metadata(id)).containsEntry("attempts", "2").containsEntry("attempt.1.error", "UPSTREAM_TIMEOUT")
+                .containsEntry("attempt.2.outcome", "SUCCEEDED");
+        assertThat(writer.isProcessed(id)).isTrue();
+    }
+
+    @Test
+    void failureRecordedBeforeClassificationCanStillBeRetried() {
+        String id = users.submitJob(List.of(new UserDTO("old@example.com", "Old")));
+        provider.fail(claim(), "CLIENT_CALL_FAILED", true);
+        redis.opsForHash().delete(QueueProvider.metadataKey(id), "retryable");
+        provider.retry(id);
+        assertThat(provider.metadata(id)).containsEntry("status", "PENDING");
+    }
+
+    @Test
+    void jobAndDlqListsArePagedByOffsetAndLimit() throws Exception {
+        enqueue("first", "second", "third");
+        // 같은 밀리초에 등록돼도 순서가 정해지도록 등록 시각을 지정한다.
+        for (String id : List.of("first", "second", "third")) {
+            provider.fail(claim(), "UPSTREAM_5XX", true);
+            redis.opsForZSet().add(QueueProvider.INDEX, id, List.of("first", "second", "third").indexOf(id));
+        }
+        for (String path : List.of("/ops/jobs", "/ops/dlq")) {
+            assertThat(pageIds(path, 0, 2)).containsExactly("third", "second");
+            assertThat(pageIds(path, 2, 2)).containsExactly("first");
+            assertThat(pageIds(path, 4, 2)).isEmpty();
+        }
+    }
+
+    private List<String> pageIds(String path, int offset, int limit) throws Exception {
+        String body = mvc.perform(get(path + "?offset=" + offset + "&limit=" + limit).header("Authorization", "Bearer test-secret"))
+                .andExpect(status().isOk()).andReturn().getResponse().getContentAsString();
+        List<String> ids = new ArrayList<>();
+        mapper.readTree(body).forEach(job -> ids.add(job.get("jobId").asString()));
+        return ids;
+    }
+
+    @Test
     void duplicateRetryAndAttemptLimitDoNotAddExtraQueueEntries() {
         String id = users.submitJob(List.of(new UserDTO("limit@example.com", "Limit")));
         for (int attempt = 1; attempt <= policy.getMaxAttempts(); attempt++) {
-            provider.fail(claim(), "FAILURE");
+            provider.fail(claim(), "FAILURE", true);
             if (attempt < policy.getMaxAttempts()) {
                 provider.retry(id);
                 assertThatThrownBy(() -> provider.retry(id)).isInstanceOf(IllegalStateException.class);
@@ -270,7 +340,7 @@ class RedisQueueIntegrationTest {
     @Test
     void expiryRejectsRetryEvenBeforeCleanupRuns() {
         String id = users.submitJob(List.of(new UserDTO("expiry@example.com", "Expiry")));
-        provider.fail(claim(), "FAILURE");
+        provider.fail(claim(), "FAILURE", true);
         redis.opsForHash().put(QueueProvider.metadataKey(id), "expiresAt", Long.toString(System.currentTimeMillis() - 1));
         assertThatThrownBy(() -> provider.retry(id)).hasMessageContaining("deadline");
         assertThat(provider.getQueueSize(QUEUE.getDlqKey())).isEqualTo(1);
@@ -283,7 +353,7 @@ class RedisQueueIntegrationTest {
         userHandler.process(completed);
         provider.removeProcessingQueue(QUEUE.getProcessingKey(), done);
         String failed = users.submitJob(List.of(new UserDTO("failed@example.com", "Failed")));
-        provider.fail(claim(), "FAILURE");
+        provider.fail(claim(), "FAILURE", true);
         String active = users.submitJob(List.of(new UserDTO("active@example.com", "Active")));
         claim();
         String pending = users.submitJob(List.of(new UserDTO("pending@example.com", "Pending")));
@@ -307,7 +377,7 @@ class RedisQueueIntegrationTest {
     @Test
     void retryCancelsPayloadExpiration() {
         String id = users.submitJob(List.of(new UserDTO("keep@example.com", "Keep")));
-        provider.fail(claim(), "FAILURE");
+        provider.fail(claim(), "FAILURE", true);
         long expiry = Long.parseLong(provider.metadata(id).get("expiresAt"));
         provider.retry(id);
         provider.cleanup(expiry + 1);
@@ -328,12 +398,12 @@ class RedisQueueIntegrationTest {
                 .andExpect(org.springframework.test.web.servlet.result.MockMvcResultMatchers.status().isAccepted())
                 .andReturn().getResponse().getContentAsString();
         String id = mapper.readTree(body).get("jobId").asString();
-        provider.fail(claim(), "TRANSIENT_FAILURE");
+        provider.fail(claim(), "UPSTREAM_5XX", true);
         String dlq = mvc.perform(org.springframework.test.web.servlet.request.MockMvcRequestBuilders.get("/ops/dlq")
                         .header("Authorization", "Bearer test-secret"))
                 .andExpect(org.springframework.test.web.servlet.result.MockMvcResultMatchers.status().isOk())
                 .andReturn().getResponse().getContentAsString();
-        assertThat(dlq).contains(id, "TRANSIENT_FAILURE").doesNotContain("private@example.com", "Private");
+        assertThat(dlq).contains(id, "UPSTREAM_5XX").doesNotContain("private@example.com", "Private");
         mvc.perform(org.springframework.test.web.servlet.request.MockMvcRequestBuilders.post("/ops/jobs/" + id + "/retry")
                         .header("Authorization", "Bearer test-secret"))
                 .andExpect(org.springframework.test.web.servlet.result.MockMvcResultMatchers.status().isAccepted());
@@ -361,7 +431,7 @@ class RedisQueueIntegrationTest {
                     "http://127.0.0.1:" + server.getAddress().getPort() + "/hook", mapper, policy);
             var monitor = new com.test.redis.demo.queue.operations.QueueMonitor(provider, List.of(), policy, notifier);
             String failed = users.submitJob(List.of(new UserDTO("private@example.com", "Private")));
-            provider.fail(claim(), "TRANSIENT_FAILURE");
+            provider.fail(claim(), "UPSTREAM_5XX", true);
             long now = System.currentTimeMillis();
             monitor.tick(now);
             assertThat(notifier.status()).containsEntry("deliveryFailures", 1L);
@@ -395,7 +465,7 @@ class RedisQueueIntegrationTest {
         Thread worker = new Thread(consumer::consume);
         try {
             String expiredSoon = users.submitJob(List.of(new UserDTO("soon@example.com", "Soon")));
-            provider.fail(claim(), "FAILURE");
+            provider.fail(claim(), "FAILURE", true);
             long now = System.currentTimeMillis();
             long deadline = now + 1000;
             redis.opsForHash().put(QueueProvider.metadataKey(expiredSoon), "expiresAt", Long.toString(deadline));
@@ -405,7 +475,7 @@ class RedisQueueIntegrationTest {
             worker.start();
             worker.join(5000);
             assertThat(consumer.getState()).isEqualTo("FAILED");
-            // Remove only the deliberately corrupted test message to inspect the other conditions.
+            // 나머지 조건을 확인하기 위해 일부러 넣은 손상 메시지만 제거한다.
             redis.delete(QUEUE.getProcessingKey());
             String pending = users.submitJob(List.of(new UserDTO("old@example.com", "Old")));
             redis.opsForHash().put(QueueProvider.metadataKey(pending), "updatedAt",
@@ -476,10 +546,12 @@ class RedisQueueIntegrationTest {
     }
 
     @Test
-    void missingHandlerMovesToDlq() {
+    void missingHandlerMovesToDlq(org.springframework.boot.test.system.CapturedOutput output) {
         enqueue("no-handler");
         start();
         await().atMost(WAIT).untilAsserted(() -> assertDlq("no-handler"));
+        assertThat(provider.metadata("no-handler")).containsEntry("lastFailure", "HANDLER_NOT_FOUND").containsEntry("retryable", "false");
+        assertThat(output.getAll()).contains("jobId=no-handler, reason=HANDLER_NOT_FOUND, retryable=false, at=");
         assertThat(provider.getQueueSize(QUEUE.getProcessingKey())).isZero();
     }
 
@@ -488,6 +560,7 @@ class RedisQueueIntegrationTest {
         enqueue("missing-data");
         start(userHandler);
         await().atMost(WAIT).untilAsserted(() -> assertDlq("missing-data"));
+        assertThat(provider.metadata("missing-data")).containsEntry("lastFailure", "MISSING_STAGING").containsEntry("retryable", "false");
     }
 
     @Test
@@ -536,7 +609,7 @@ class RedisQueueIntegrationTest {
         redis.opsForHash().delete(QueueProvider.metadataKey(id), "attempts");
         var before = provider.metadata(id);
         assertThatThrownBy(() -> provider.removeProcessingQueue(QUEUE.getProcessingKey(), job)).isInstanceOf(RuntimeException.class);
-        assertThatThrownBy(() -> provider.fail(job, "FAILURE")).isInstanceOf(RuntimeException.class);
+        assertThatThrownBy(() -> provider.fail(job, "FAILURE", true)).isInstanceOf(RuntimeException.class);
         assertThatThrownBy(() -> provider.recover(QUEUE)).isInstanceOf(RuntimeException.class);
         assertThat(provider.metadata(id)).isEqualTo(before);
         assertThat(staging.getStagedData(id)).isNotNull();
@@ -548,7 +621,7 @@ class RedisQueueIntegrationTest {
     @Test
     void cleanupWithIncompleteMetadataKeepsTheFailedJob() {
         String id = users.submitJob(List.of(new UserDTO("keep@example.com", "Keep")));
-        provider.fail(claim(), "FAILURE");
+        provider.fail(claim(), "FAILURE", true);
         redis.opsForHash().delete(QueueProvider.metadataKey(id), "metadataExpiresAt");
         var before = provider.metadata(id);
         long afterRetention = System.currentTimeMillis() + Duration.ofDays(31).toMillis();
@@ -564,7 +637,8 @@ class RedisQueueIntegrationTest {
         String id = users.submitJob(List.of(new UserDTO("long@example.com", tooLong)));
         start(userHandler);
         await().atMost(WAIT).untilAsserted(() -> assertThat(provider.metadata(id)).containsEntry("lastFailure", "INVALID_USER"));
-        assertThat(output.getAll()).doesNotContain("PRIVATE-NAME-");
+        assertThat(output.getAll()).contains("jobId=" + id + ", reason=INVALID_USER, retryable=false, at=com.test.redis.demo.user.service.UserWriter")
+                .doesNotContain("PRIVATE-NAME-", "long@example.com");
     }
 
     @Test
@@ -572,7 +646,7 @@ class RedisQueueIntegrationTest {
         enqueue("throws");
         start(handler(ignored -> { throw new IllegalStateException("rejected private@example.com"); }));
         await().atMost(WAIT).untilAsserted(() -> assertDlq("throws"));
-        assertThat(output.getAll()).contains("reason=IllegalStateException").doesNotContain("private@example.com");
+        assertThat(output.getAll()).contains("jobId=throws, reason=IllegalStateException, retryable=true, at=").doesNotContain("private@example.com");
     }
 
     @Test
@@ -638,7 +712,9 @@ class RedisQueueIntegrationTest {
     void dashboardPageIsPublicButItsDataIsNot() throws Exception {
         String page = mvc.perform(get("/index.html")).andExpect(status().isOk()).andReturn().getResponse()
                 .getContentAsString(java.nio.charset.StandardCharsets.UTF_8);
-        assertThat(page).contains("/ops/queues").doesNotContain("test-secret", "innerHTML");
+        assertThat(page).contains("/ops/queues", "textContent", "Authorization")
+                .doesNotContain("test-secret", "innerHTML", "outerHTML", "insertAdjacentHTML", "document.write");
+        assertThat(page).contains("dlqPrev", "dlqNext", "jobsPrev", "jobsNext", "로컬 시연용");
         mvc.perform(get("/")).andExpect(status().isOk());
         mvc.perform(get("/ops/queues")).andExpect(status().isUnauthorized());
         mvc.perform(get("/ops/../index.html")).andExpect(status().isUnauthorized());
@@ -735,7 +811,7 @@ class RedisQueueIntegrationTest {
                     release.await();
                     finished = true;
                 } catch (InterruptedException e) {
-                    interrupted.countDown(); // Deliberately simulate a badly behaved external adapter.
+                    interrupted.countDown(); // 취소를 무시하는 외부 어댑터를 재현한다.
                 }
             }
             return true;

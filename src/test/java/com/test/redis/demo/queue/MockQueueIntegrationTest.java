@@ -39,11 +39,12 @@ class MockQueueIntegrationTest {
             assertThat(provider.getQueueSize(QueueType.USER.getDlqKey())).isEqualTo(1);
             String log = output.getAll();
             assertThat(log).contains("[MOCK SUCCESS]", "[MOCK RETRY]", "[MOCK MAIL]");
-            assertThat(log.split("\\[MOCK CALL\\]", -1)).hasSize(8); // 1 + 3 + 3 calls
-            assertThat(log.split("\\[MOCK MAIL\\]", -1)).hasSize(2); // only exhausted job
-            // Client retries do not dequeue/requeue the job or advance the next job.
+            assertThat(log.split("\\[MOCK CALL\\]", -1)).hasSize(8); // 호출 1회 + 3회 + 3회
+            assertThat(log.split("\\[MOCK MAIL\\]", -1)).hasSize(2); // 모든 시도가 실패한 작업만 알림
+            // 호출 재시도는 작업을 큐에 다시 넣거나 다음 작업으로 넘어가지 않는다.
             var dlq = provider.dlq(QueueType.USER, 0, 10).get(0);
-            assertThat(dlq).containsEntry("attempts", "1").containsEntry("lastFailure", "CLIENT_CALL_FAILED");
+            assertThat(dlq).containsEntry("attempts", "1").containsEntry("lastFailure", "UPSTREAM_5XX")
+                    .containsEntry("attempt.1.error", "UPSTREAM_5XX").containsEntry("retryable", "true");
         }
     }
 }
