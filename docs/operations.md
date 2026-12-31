@@ -6,7 +6,7 @@
 
 ## Mock 데모 실행
 
-JDK 17과 실행 중인 Docker 엔진이 필요합니다. Redis와 큐의 상태 변경은 실제로 실행하고, 외부 업무 호출·메일 발송은 로그로 대체합니다. 기본 모드에서는 DB를 생성하거나 Webhook을 발송하지 않습니다.
+JDK 25와 실행 중인 Docker 엔진이 필요합니다. Redis와 큐의 상태 변경은 실제로 실행하고, 외부 업무 호출·메일 발송은 로그로 대체합니다. 기본 모드에서는 DB를 생성하거나 Webhook을 발송하지 않습니다.
 
 ```sh
 docker compose up -d --wait
@@ -31,6 +31,8 @@ bash ./gradlew bootRun --args='--spring.profiles.active=demo'
 | `success@example.invalid` | 첫 호출 성공 | SUCCEEDED |
 | `retry@example.invalid` | 2회 실패 후 3번째 호출 성공 | SUCCEEDED |
 | `fail@example.invalid` | 3회 모두 실패, 최종 실패 알림 로그 | DLQ |
+
+대시보드에서 고를 수 있는 `recover@example.invalid`는 첫 실행에서 DLQ로 가고, 수동 재처리하면 성공합니다. 재처리 흐름을 시연할 때 사용합니다.
 
 ```text
 [MOCK CALL] jobId=..., attempt=1/3
@@ -74,13 +76,14 @@ Mock은 호출 흐름을 보여주는 예제이므로 실제 HTTP 상태 코드�
 | Redis `queue:pending:user-jobs` | 대기 중 작업 명세 List |
 | Redis `queue:processing:user-jobs` | 가져왔지만 완료 확인되지 않은 작업 List |
 | Redis `queue:dlq:user-jobs` | 실패한 작업 명세 List |
+| Redis `queue:lease:user-jobs` | 작업을 소비할 수 있는 인스턴스의 ID. TTL 15초, 5초마다 갱신 |
 | Redis `queue:job:<jobId>` | 상태, 시도 횟수, 실패 코드, 시도별 이력, 보존 기한 Hash |
 | Redis `queue:jobs`, `queue:retention` | 조회·만료 처리를 위한 Sorted Set |
 | Redis `queue:counters` | 성공·실패 처리 횟수 |
 | DB `processed_job` | jobId 고유 키와 처리 시각. 자동 삭제하지 않음 |
 | DB `app_user` | 해당 작업으로 저장한 email·displayName. 비밀번호를 취급하지 않음 |
 
-작업 명세는 `{"jobType":"USER_ADD","jobId":"..."}` 형식입니다. `StringRedisTemplate`과 명시적인 Jackson 타입으로 읽고 씁니다. 등록, 성공, DLQ 이동, 재처리, 정리는 Lua에서 상태 검사와 변경을 함께 수행합니다. Lua는 오류 시 롤백하지 않으므로 변경 전에 키 타입과 전제 상태를 검사합니다.
+`Pending`에서 `Processing`으로의 이동은 `LMOVE`로 수행하고, 큐가 비어 있으면 `BLMOVE`로 최대 5초 기다립니다. 작업 명세는 `{"jobType":"USER_ADD","jobId":"..."}` 형식입니다. `StringRedisTemplate`과 명시적인 Jackson 타입으로 읽고 씁니다. 등록, 성공, DLQ 이동, 재처리, 정리는 Lua에서 상태 검사와 변경을 함께 수행합니다. Lua는 오류 시 롤백하지 않으므로 변경 전에 키 타입, 전제 상태, 락 소유자, 이후 쓰기에 필요한 메타데이터 필드를 검사합니다.
 
 ## 장애 복구와 멱등성
 
@@ -93,15 +96,35 @@ Mock은 호출 흐름을 보여주는 예제이므로 실제 HTTP 상태 코드�
 | DB 커밋 후 Redis 성공 처리 전 | DB 처리 이력을 확인해 저장을 생략하고 Redis 상태만 완료 |
 | Redis 성공 처리 후 | Processing에 없으므로 복구 대상이 아님 |
 
-자동 복구는 **애플리케이션 시작 시**, 이전 인스턴스가 종료됐다는 전제에서만 수행합니다. 이미 대기 중인 작업보다 복구 작업을 먼저 처리합니다. 실행 중 Consumer가 Redis 오류로 멈추면 알림을 보내고, 원인을 해결한 뒤 앱을 재시작합니다. 손상되거나 메타데이터가 없는 메시지는 삭제하지 않고 오류로 남깁니다.
+Consumer는 다음 작업을 가져오기 전에 매번 `Processing`을 확인하고, 남은 작업이 있으면 이미 대기 중인 작업보다 먼저 처리합니다. 앱 재시작뿐 아니라 Redis 응답이 유실된 경우도 같은 방법으로 복구합니다.
+
+DB 커밋은 프로세스가 강제 종료돼도 남아 있어야 합니다. H2는 기본으로 커밋을 늦게 디스크에 기록하므로 `WRITE_DELAY=0`을 지정합니다. 이 설정이 없으면 Redis에는 `SUCCEEDED`로 남은 작업이 DB에서 사라질 수 있습니다. 다른 DB를 연결할 때도 커밋 내구성 설정을 확인해야 합니다.
+
+### Redis 연결이 끊겼을 때
+
+연결 실패와 응답 시간 초과는 Consumer를 멈추지 않습니다. 상태를 `RECONNECTING`으로 바꾸고 1초 간격으로 다시 시도하며, 연결되면 `Processing`을 복구한 뒤 이어서 처리합니다. Handler 안에서 Redis 연결이 끊긴 경우도 작업 실패로 보지 않고 다시 실행합니다.
+
+잘못된 키 타입, 손상된 메시지, 메타데이터가 없는 작업은 기다려도 해결되지 않습니다. 이때는 내용을 지우지 않고 Consumer만 `FAILED`로 멈춥니다. 앱과 운영 API는 계속 동작하며, 원인을 해결한 뒤 앱을 재시작합니다.
+
+### 인스턴스가 두 개 떠 있을 때
+
+배포 중에는 이전 버전과 새 버전이 함께 실행될 수 있습니다. 작업 소비와 복구는 `queue:lease:user-jobs` 락을 가진 인스턴스만 수행하고, 나머지는 `STANDBY`로 기다립니다.
+
+| 상황 | 동작 |
+|---|---|
+| 이전 인스턴스가 정상 종료 | 진행 중인 작업을 마치고 락을 반납. 새 인스턴스가 약 1초 안에 이어받음 |
+| 이전 인스턴스가 강제 종료 | 락이 만료된 뒤(기본 최대 15초) 새 인스턴스가 이어받아 복구 |
+| 이전 인스턴스가 오래 멈췄다가 깨어남 | 시작·성공·실패·복구 처리 때 Lua가 락 소유자를 확인해 거부. 이전 인스턴스는 `STANDBY`로 전환 |
+
+마지막 경우 Handler 자체는 두 인스턴스에서 겹쳐 실행될 수 있습니다. 완료 처리는 한쪽만 인정되고, DB 저장은 jobId 고유 제약으로 한 번만 반영됩니다.
 
 이는 작업의 재실행을 허용하면서 **동일 jobId의 DB 반영을 한 번으로 제한**하는 설계입니다. 외부 HTTP 호출·메일 발송 같은 부수 효과까지 한 번으로 보장하지는 않습니다. 새 Handler를 추가할 때도 별도의 멱등성 구현이 필요합니다.
 
-등록 API를 다시 호출하면 새 jobId가 생깁니다. 등록 응답을 잃은 요청의 중복 제출을 막는 클라이언트 요청 키 기능은 포함하지 않습니다.
+등록 요청에 `Idempotency-Key` 헤더를 넣으면 응답을 받지 못해 다시 보내도 작업이 한 번만 등록됩니다. 같은 키와 같은 본문이면 처음 만든 jobId를 돌려주고, 본문이 다르면 새 작업으로 등록해 데이터를 조용히 버리지 않습니다. 메타데이터 보존 기간(기본 90일) 동안 유효하며, 키는 새 요청마다 UUID로 만들고, 재전송할 때는 같은 키를 그대로 씁니다. 헤더가 없으면 호출할 때마다 새 작업이 생깁니다.
 
 ## DLQ 조회와 재처리
 
-실패 시 작업 데이터는 보존하고 실패 코드, 마지막 실패 시각, 실행 횟수, 시도별 결과를 기록합니다. 예를 들어 `MISSING_STAGING`, `INVALID_USER`, `HANDLER_NOT_FOUND`, `HANDLER_RETURNED_FALSE` 또는 예외 클래스 이름을 확인할 수 있습니다. 메타데이터와 알림에는 제출한 사용자 원문을 넣지 않습니다.
+실패 시 작업 데이터는 보존하고 실패 코드, 마지막 실패 시각, 실행 횟수, 시도별 결과를 기록합니다. 예를 들어 `MISSING_STAGING`, `INVALID_USER`, `CLIENT_CALL_FAILED`, `HANDLER_NOT_FOUND`, `HANDLER_RETURNED_FALSE` 또는 예외 클래스 이름을 확인할 수 있습니다. 메타데이터와 알림에는 제출한 사용자 원문을 넣지 않습니다.
 
 수동 재처리는 다음 조건을 모두 만족해야 합니다.
 
@@ -111,18 +134,27 @@ Mock은 호출 흐름을 보여주는 예제이므로 실제 HTTP 상태 코드�
 
 성공하면 같은 jobId를 Pending에 한 번만 등록하고 기존 만료 예약을 취소합니다. 중복 재처리 요청, 만료된 작업, 횟수 초과는 `409 Conflict`입니다. 재처리 작업은 Pending의 기존 작업 뒤에 배치합니다. 이미 지나간 실패 작업의 원래 순서를 복원하지는 않습니다.
 
-장애 복구 실행도 `attempts`에 기록합니다. 시작 시 Processing 복구는 수동 재처리 한도와 별개로 수행하므로, DB 커밋 뒤 중단된 작업도 처리 이력을 확인할 수 있습니다. 자동 DLQ 재시도와 백오프는 제공하지 않습니다.
+장애 복구 실행도 `attempts`에 기록합니다. Processing 복구는 수동 재처리 한도와 별개로 수행하므로, DB 커밋 뒤 중단된 작업도 처리 이력을 확인할 수 있습니다. 자동 DLQ 재시도와 백오프는 제공하지 않습니다.
 
 ## 모니터링과 Webhook
 
 기본 15초 간격으로 다음 상태를 점검합니다. HTTP API에서도 같은 지표를 조회할 수 있습니다.
 
 - 큐별 Pending·Processing·DLQ 길이, 가장 오래된 작업의 대기 시간
-- Consumer 상태: `STOPPED`, `RUNNING`, `STOPPING`, `FAILED`
+- Consumer 상태: `STARTING`, `RUNNING`, `STANDBY`(다른 인스턴스가 처리 중), `RECONNECTING`(Redis 재연결 중), `STOPPING`, `STOPPED`, `FAILED`
 - 누적 성공·실패 처리 횟수와 실패율
 - DLQ 원문 만료 임박, 모니터링·정리 실패, Webhook 발송 실패 상태
 
 실패율은 `실패 / (성공 + 실패)`이며 완료된 시도를 기준으로 합니다. 중단된 시도는 분모에 포함하지 않습니다. Redis 카운터를 초기화하면 누적값도 초기화됩니다.
+
+### Prometheus와 헬스 체크
+
+| 경로 | 인증 | 내용 |
+|---|---|---|
+| `/actuator/prometheus` | Bearer 토큰 | `queue_size{queue,state}`: 대기·처리 중·DLQ 길이. `queue_job_duration_seconds{queue,outcome}`: 처리 시간 히스토그램과 성공·실패 건수 |
+| `/actuator/health` | 없음 | Consumer가 `FAILED`이거나 Redis·DB에 연결할 수 없으면 `DOWN`(503). `STANDBY`는 `UP`이라 배포 중 새 인스턴스가 준비 상태로 인정됨 |
+
+### Webhook
 
 `QUEUE_WEBHOOK_URL`을 설정하면 다음 형식으로 HTTP POST를 보냅니다.
 
@@ -152,7 +184,7 @@ Staging은 작업별 키로 분리했지만, 등록 시 무조건 TTL을 걸지�
 
 ## 실행하기
 
-JDK 17과 실행 중인 Docker 엔진이 필요합니다. 프로젝트 루트에서 실행합니다.
+JDK 25와 실행 중인 Docker 엔진이 필요합니다. 프로젝트 루트에서 실행합니다.
 
 ### Redis와 예제 작업
 
@@ -180,7 +212,7 @@ bash ./gradlew bootRun --args='--spring.profiles.active=database,demo'
 
 ### 운영 API 사용
 
-HTTP 서버는 기본 `127.0.0.1:8080`에 바인딩됩니다. 모든 HTTP 요청에 `Authorization: Bearer <QUEUE_OPS_TOKEN>`이 필요합니다. 토큰을 설정하지 않으면 API는 `503`, 잘못된 토큰은 `401`을 반환합니다. 데모 Consumer 실행 자체는 토큰 없이도 가능합니다.
+HTTP 서버는 기본 `127.0.0.1:8080`에 바인딩됩니다. 대시보드 화면(`/`)과 `/actuator/health`를 제외한 모든 HTTP 요청에 `Authorization: Bearer <QUEUE_OPS_TOKEN>`이 필요합니다. 대시보드도 화면만 공개되며, 데이터는 토큰을 입력해야 조회됩니다. 토큰을 설정하지 않으면 API는 `503`, 잘못된 토큰은 `401`을 반환합니다. 데모 Consumer 실행 자체는 토큰 없이도 가능합니다.
 
 아래 예시는 앱을 실행한 것과 같은 토큰을 설정한 별도 PowerShell에서 실행합니다.
 
@@ -238,6 +270,7 @@ docker compose down
 | `queue.policy.dlq-retention` / `metadata-retention` | `30d` / `90d` |
 | `queue.policy.expiry-warning` / `stuck-threshold` | `1d` / `5m` |
 | `queue.policy.alert-cooldown` | `5m` |
+| `queue.policy.lease-ttl` | `15s`: 강제 종료된 인스턴스의 작업을 다른 인스턴스가 이어받기까지 걸리는 최대 시간 |
 | `spring.lifecycle.timeout-per-shutdown-phase` | `60s` |
 | `queue.shutdown.grace-period` | `45s`: 진행 중 작업의 정상 완료 대기 |
 | `queue.shutdown.interrupt-wait` | `5s`: 취소·interrupt 이후 정리 대기 |
@@ -265,19 +298,30 @@ bash ./gradlew clean build
 - interrupt를 무시한 Handler의 늦은 완료 처리 차단과 Processing 보존
 - DB 일부 저장 실패 시 업무 행·처리 이력 동시 롤백
 - DB 파일을 닫고 앱을 다시 시작해도 커밋된 작업의 중복 저장 방지
+- 1,000건을 처리하는 앱 프로세스를 3회 강제 종료해도 유실·중복 없음
+- Redis가 끊겼다가 돌아오면 Consumer가 스스로 재개
+- 두 인스턴스가 겹쳐도 한쪽만 처리하고, 락을 잃은 인스턴스의 완료 처리는 거부
+- 메타데이터가 불완전하면 Lua가 아무것도 변경하지 않음
+- 같은 `Idempotency-Key`의 중복 등록 방지
+- 실패 로그에 제출한 사용자 값이 남지 않음
 - DLQ 원인·이력·시도 횟수, 재처리 중복 요청과 횟수 제한
 - DLQ 원문 만료·메타데이터 만료, 활성 작업과 DB 처리 이력 보존
 - 운영 API 인증·조회·등록·재처리 상태 코드
 - 실제 HTTP Webhook 수신, 중복 억제, 실패 후 재전송, 알림 실패 중에도 작업 처리
 - Consumer 중단·적체·만료 임박 알림
 
-결과는 `build/reports/tests/test/index.html`에 생성됩니다. GitHub Actions에 Java 17 빌드와 Docker 기반 테스트가 설정되어 있습니다. 원격 CI 실행 결과는 저장소에 반영한 뒤 확인할 수 있습니다.
+결과는 `build/reports/tests/test/index.html`에 생성됩니다. GitHub Actions에 Java 25 빌드와 Docker 기반 테스트가 설정되어 있습니다.
+
+성능 측정은 기본 테스트에서 제외했으며 `gradlew benchmark`로 따로 실행합니다. 등록 응답 시간, 실행 시간, 처리량, Redis 메모리를 출력합니다.
 
 DB 및 운영 기능에 더해 기본 Mock 데모의 호출 재시도·최종 실패 로그와 DB·외부 Webhook 비활성화도 테스트합니다.
 
 ## 적용 범위와 한계
 
-- 단일 애플리케이션 인스턴스·standalone Redis 전용입니다. 분산 락·Redis Cluster를 지원하지 않습니다.
+- standalone Redis 전용이며 Redis Cluster는 지원하지 않습니다. 인스턴스를 여러 개 띄워도 큐마다 하나만 처리하는 Active-Standby 구조라 처리량은 늘지 않습니다.
+- Handler 실행 시간 제한이 없습니다. 끝나지 않는 Handler는 뒤의 작업을 모두 막으며, 기본 5분 뒤 지연 알림만 보냅니다. 연동 호출에 제한 시간을 두어야 합니다.
+- `database` 프로필의 Handler는 일시적인 DB 오류도 재시도하지 않고 DLQ로 보냅니다.
+- 등록 건수와 큐 길이에 상한이 없습니다.
 - 실패 작업을 DLQ로 보낸 뒤 다음 작업은 진행합니다. 앞 작업의 성공을 반드시 요구하는 워크플로가 아닙니다.
 - 앱 종료 시 다음 반복의 작업 획득을 멈춥니다. 이미 진행 중인 5초 blocking poll이 반환한 작업은 처리할 수 있습니다. 기본 45초 대기 후 취소·interrupt를 요청하고 5초 정리를 기다립니다. 취소를 무시하는 Handler의 강제 종료는 보장하지 않습니다.
 - Redis와 DB 사이에 분산 트랜잭션은 없습니다. Redis 자체 데이터 유실, 서로 다른 시점의 Redis·DB 백업 복원까지 자동 해결하지 않습니다.
