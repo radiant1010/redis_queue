@@ -45,7 +45,17 @@ dependencies {
 }
 
 tasks.named('test') {
-	useJUnitPlatform()
+	useJUnitPlatform { excludeTags 'benchmark' }
+}
+
+tasks.register('benchmark', Test) {
+	description = 'Measures submit latency, sequential throughput and backlog memory.'
+	group = 'verification'
+	testClassesDirs = sourceSets.test.output.classesDirs
+	classpath = sourceSets.test.runtimeClasspath
+	useJUnitPlatform { includeTags 'benchmark' }
+	outputs.upToDateWhen { false }
+	testLogging.showStandardStreams = true
 }
 
 tasks.withType(JavaCompile).configureEach {

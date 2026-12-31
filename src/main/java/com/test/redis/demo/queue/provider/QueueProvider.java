@@ -8,6 +8,8 @@ import com.test.redis.demo.queue.operations.QueuePolicy;
 import com.test.redis.demo.queue.payload.JobPayload;
 import lombok.RequiredArgsConstructor;
 import org.springframework.core.io.ClassPathResource;
+import org.springframework.data.redis.core.ListOperations.MoveFrom;
+import org.springframework.data.redis.core.ListOperations.MoveTo;
 import org.springframework.data.redis.core.StringRedisTemplate;
 import org.springframework.data.redis.core.script.DefaultRedisScript;
 import org.springframework.data.redis.core.script.RedisScript;
@@ -73,7 +75,11 @@ public class QueueProvider {
     }
 
     public Optional<JobPayload> dequeueAndMoveToProcessing(String pendingKey, String processingKey, Duration timeout) {
-        String json = redisTemplate.opsForList().rightPopAndLeftPush(pendingKey, processingKey, timeout);
+        MoveFrom<String> from = MoveFrom.fromTail(pendingKey);
+        MoveTo<String> to = MoveTo.toHead(processingKey);
+        // A blocking command opens its own connection every time, so block only when nothing is waiting.
+        String json = redisTemplate.opsForList().move(from, to);
+        if (json == null) json = redisTemplate.opsForList().move(from, to, timeout);
         if (json == null) return Optional.empty();
         JobPayload job = fromJson(json);
         QueueType queue = job.jobType().getQueueType();
