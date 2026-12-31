@@ -12,7 +12,7 @@ import org.springframework.context.annotation.Configuration;
 import java.util.List;
 import java.util.Map;
 
-/** Prometheus 큐 길이 게이지와 헬스 체크 빈 설정 (작업 처리 시간은 Consumer가 기록). */
+/** Prometheus 큐 길이 게이지와 헬스 체크 Bean 설정 (작업 처리 시간은 Consumer가 기록). */
 @Configuration
 public class QueueObservability {
     @Bean

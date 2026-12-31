@@ -38,7 +38,7 @@ class UserServiceTest {
         // when : submitJob 메서드 호출
         String resultJobId = userService.submitJob(mockUsers);
 
-        // then
+        // then : 위임 여부와 반환된 jobId 확인
         verify(mockUserStagingService, times(1)).processAndEnqueue(mockUsers);
         assertThat(resultJobId).isEqualTo(mockJobId);
     }

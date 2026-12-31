@@ -61,7 +61,7 @@ class JobConsumerExecutorTest {
         JobConsumerExecutor executor = new JobConsumerExecutor(List.copyOf(consumers));
         try {
             executor.start();
-            executor.start(); // Repeated start must not submit duplicate workers.
+            executor.start(); // 다시 시작해도 워커를 중복 등록하지 않아야 한다.
             for (BlockingConsumer consumer : consumers) {
                 assertThat(consumer.entered.await(3, TimeUnit.SECONDS)).isTrue();
             }

@@ -67,7 +67,7 @@ public class QueueJobConsumer implements JobConsumer {
     public void start() {
         this.aborted = false;
         this.running = true;
-        state = "STARTING"; // Consumer 스레드가 소유권 락을 확보한 뒤 미완료 작업을 복구한다.
+        state = "STARTING"; // Consumer 스레드가 Lease를 확보한 뒤 미완료 작업을 복구한다.
     }
 
     @Override
@@ -112,7 +112,7 @@ public class QueueJobConsumer implements JobConsumer {
             queueProvider.dequeueAndMoveToProcessing(pendingKey, processingKey, Duration.ofSeconds(5))
                     .ifPresent(this::dispatch);
         } catch (ClaimLostException e) {
-            log.warn("[{}] 작업 소유권이 바뀌어 완료 처리하지 않았습니다. 락을 다시 확인합니다.", consumerName);
+            log.warn("[{}] 작업 소유권이 바뀌어 완료 처리하지 않았습니다. Lease를 다시 확인합니다.", consumerName);
         } catch (Exception e) {
             if (running && !Thread.currentThread().isInterrupted() && isRedisUnavailable(e)) {
                 changeState("RECONNECTING");
@@ -156,9 +156,9 @@ public class QueueJobConsumer implements JobConsumer {
 
     private void renewLease() {
         try {
-            queueProvider.renewLease(queueType); // 락 소유자인 경우에만 TTL을 연장한다.
+            queueProvider.renewLease(queueType); // Lease 소유자인 경우에만 TTL을 연장한다.
         } catch (Exception e) {
-            log.warn("[{}] 락 갱신 실패: {}", consumerName, e.toString());
+            log.warn("[{}] Lease 갱신 실패: {}", consumerName, e.toString());
         }
     }
 
@@ -167,7 +167,7 @@ public class QueueJobConsumer implements JobConsumer {
             queueProvider.releaseLease(queueType);
         } catch (Exception e) {
             // 인터럽트나 연결 단절로 반납에 실패하면 TTL 만료 후 자동 해제된다.
-            log.warn("[{}] 락을 반납하지 못했습니다. TTL 이후 자동 만료됩니다: {}", consumerName, e.toString());
+            log.warn("[{}] Lease를 반납하지 못했습니다. TTL 이후 자동 만료됩니다: {}", consumerName, e.toString());
         }
     }
 

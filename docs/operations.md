@@ -6,7 +6,7 @@
 
 ## Mock 데모 실행
 
-JDK 25와 실행 중인 Docker 엔진이 필요합니다. Redis와 큐의 상태 변경은 실제로 실행하고, 외부 업무 호출과 메일 발송은 로그로 대체합니다. 기본 모드에서는 DB를 생성하거나 Webhook을 발송하지 않습니다.
+JDK 25와 실행 중인 Docker 엔진이 필요합니다. Redis와 큐의 상태 변경(State Transition)은 실제로 실행하고, 외부 업무 호출과 메일 발송은 로그로 대체합니다. 기본 모드에서는 DB를 생성하거나 Webhook을 발송하지 않습니다.
 
 ```sh
 docker compose up -d --wait
@@ -80,9 +80,9 @@ Mock은 호출 흐름을 보여주는 예제이므로 실제 HTTP 호출이나 �
 | 저장소 | 내용 |
 |---|---|
 | Redis `queue:staging:user-jobs:<jobId>` | 작업별 사용자 데이터 JSON |
-| Redis `queue:pending:user-jobs` | 대기 중 작업 명세 List |
+| Redis `queue:pending:user-jobs` | 대기 중 작업의 `JobPayload` List |
 | Redis `queue:processing:user-jobs` | 가져왔지만 완료 확인되지 않은 작업 List |
-| Redis `queue:dlq:user-jobs` | 실패한 작업 명세 List |
+| Redis `queue:dlq:user-jobs` | 실패한 작업의 `JobPayload` List |
 | Redis `queue:lease:user-jobs` | 작업을 소비할 수 있는 인스턴스의 ID (TTL 15초, 5초마다 갱신) |
 | Redis `queue:job:<jobId>` | 상태, 시도 횟수, 실패 코드, 재처리 가능 여부, 시도별 이력, 보존 기한 Hash |
 | Redis `queue:jobs`, `queue:retention` | 조회와 만료 처리를 위한 Sorted Set |
@@ -90,7 +90,7 @@ Mock은 호출 흐름을 보여주는 예제이므로 실제 HTTP 호출이나 �
 | DB `processed_job` | `jobId` 고유 키와 처리 시각 (자동 삭제하지 않음) |
 | DB `app_user` | 해당 작업으로 저장한 `email`, `displayName` (비밀번호는 취급하지 않음) |
 
-`Pending`에서 `Processing`으로의 이동은 `LMOVE`로 수행하고, 큐가 비어 있으면 `BLMOVE`로 최대 5초 기다립니다. 작업 명세는 `{"jobType":"USER_ADD","jobId":"..."}` 형식입니다. `StringRedisTemplate`과 명시적인 Jackson 타입으로 읽고 씁니다. 등록, 성공, DLQ 이동, 재처리, 정리는 Lua에서 상태 검사와 변경을 함께 수행합니다. Lua는 오류 시 롤백하지 않으므로 변경 전에 키 타입, 전제 상태, 락 소유자, 이후 쓰기에 필요한 메타데이터 필드를 검사합니다.
+`Pending`에서 `Processing`으로의 이동은 `LMOVE`로 수행하고, 큐가 비어 있으면 `BLMOVE`로 최대 5초 기다립니다. `JobPayload`는 `{"jobType":"USER_ADD","jobId":"..."}` 형식입니다. `StringRedisTemplate`과 명시적인 Jackson 타입으로 읽고 씁니다. 등록, 성공, DLQ 이동, 재처리, 정리는 Lua에서 상태 검사와 변경을 함께 수행합니다. Lua는 오류 시 롤백하지 않으므로 변경 전에 키 타입, 전제 상태, Lease 소유자, 이후 쓰기에 필요한 메타데이터 필드를 검사합니다.
 
 ## 장애 복구와 멱등성
 
@@ -115,13 +115,13 @@ DB 커밋은 프로세스가 강제 종료돼도 남아 있어야 합니다. H2�
 
 ### 인스턴스가 두 개 떠 있을 때
 
-롤링 배포 중에는 이전 버전과 새 버전이 함께 실행될 수 있습니다. 작업 소비와 복구는 `queue:lease:user-jobs` 소유권 락을 가진 인스턴스만 수행하고, 나머지는 `STANDBY`로 기다립니다.
+롤링 배포 중에는 이전 버전과 새 버전이 함께 실행될 수 있습니다. 작업 소비와 복구는 `queue:lease:user-jobs` Lease(만료 시간이 있는 소유권 락)를 가진 인스턴스만 수행하고, 나머지는 `STANDBY`로 기다립니다.
 
 | 상황 | 동작 |
 |---|---|
-| 이전 인스턴스가 정상 종료 | 진행 중인 작업을 마치고 락을 반납, 새 인스턴스가 약 1초 안에 이어받음 |
-| 이전 인스턴스가 강제 종료 | 락이 만료된 뒤(기본 최대 15초) 새 인스턴스가 이어받아 복구 |
-| 이전 인스턴스가 오래 멈췄다가 깨어남 | 시작, 성공, 실패, 복구 처리 때 Lua가 락 소유자를 확인해 거부하고 이전 인스턴스는 `STANDBY`로 전환 |
+| 이전 인스턴스가 정상 종료 | 진행 중인 작업을 마치고 Lease를 반납, 새 인스턴스가 약 1초 안에 이어받음 |
+| 이전 인스턴스가 강제 종료 | Lease가 만료된 뒤(기본 최대 15초) 새 인스턴스가 이어받아 복구 |
+| 이전 인스턴스가 오래 멈췄다가 깨어남 | 시작, 성공, 실패, 복구 처리 때 Lua가 Lease 소유자를 확인해 거부하고 이전 인스턴스는 `STANDBY`로 전환 |
 
 마지막 경우 Handler 자체는 두 인스턴스에서 겹쳐 실행될 수 있습니다. 완료 처리는 한쪽만 인정되고, DB 저장은 `jobId` 고유 제약으로 한 번만 반영됩니다.
 
@@ -309,7 +309,7 @@ docker compose down
 | `queue.shutdown.grace-period` | `45s` (진행 중 작업의 정상 완료 대기) |
 | `queue.shutdown.interrupt-wait` | `5s` (취소 및 interrupt 이후 정리 대기) |
 
-보존 기간 설정은 이후 상태 전환에 적용됩니다. 이미 기록된 작업의 기한을 일괄 변경하지 않습니다. 메타데이터 보존 기간은 작업 데이터 보존 기간보다 길어야 합니다.
+보존 기간 설정은 이후 상태 변경에 적용됩니다. 이미 기록된 작업의 기한을 일괄 변경하지 않습니다. 메타데이터 보존 기간은 작업 데이터 보존 기간보다 길어야 합니다.
 
 두 Consumer 종료 대기 시간의 합은 Spring의 lifecycle 단계 제한 시간보다 짧아야 합니다. 조건을 만족하지 않으면 시작 시 설정 오류로 거부합니다. 완료 대기 시간이 지나면 Spring이 Redis 종료 단계로 넘어가기 전에 Consumer를 취소합니다. Handler가 취소를 무시하면 실제 스레드 종료 전까지 완료 콜백을 실행하지 않으며, Spring의 최종 제한 시간 이후에는 외부 Handler의 자원 접근을 보장할 수 없습니다.
 
@@ -334,7 +334,7 @@ bash ./gradlew clean build
 - DB 파일을 닫고 앱을 다시 시작해도 커밋된 작업의 중복 저장 방지
 - 1,000건을 처리하는 앱 프로세스를 3회 강제 종료해도 유실 및 중복 없음
 - Redis가 끊겼다가 돌아오면 Consumer가 스스로 재개
-- 두 인스턴스가 겹쳐도 한쪽만 처리하고, 락을 잃은 인스턴스의 완료 처리는 거부
+- 두 인스턴스가 겹쳐도 한쪽만 처리하고, Lease를 잃은 인스턴스의 완료 처리는 거부
 - 메타데이터가 불완전하면 Lua가 아무것도 변경하지 않음
 - 같은 `Idempotency-Key`의 중복 등록 방지
 - 실패 로그에 제출한 사용자 값이 남지 않음

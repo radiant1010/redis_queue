@@ -27,7 +27,7 @@ import java.util.Map;
 import static org.assertj.core.api.Assertions.assertThat;
 import static org.awaitility.Awaitility.await;
 
-/** Not part of the test task. Run with: gradlew benchmark */
+/** 기본 테스트에서 제외되며 gradlew benchmark로 실행한다. */
 @Tag("benchmark")
 @Testcontainers
 class QueueBenchmark {
@@ -36,7 +36,7 @@ class QueueBenchmark {
     @Container
     static final GenericContainer<?> REDIS = RedisTestSupport.newRedisContainer();
 
-    // The first run only warms up the JVM.
+    // 첫 실행은 JVM 워밍업용이다.
     @ParameterizedTest
     @ValueSource(ints = {500, 1_000, 10_000})
     void backlog(int jobs, @TempDir Path directory) throws Exception {

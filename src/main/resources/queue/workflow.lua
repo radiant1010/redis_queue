@@ -1,4 +1,4 @@
--- 단일 Redis 인스턴스에서 작업 상태 전이를 원자적으로 수행한다.
+-- 단일 Redis 인스턴스에서 작업 상태 변경(State Transition)을 원자적으로 수행한다.
 -- KEYS: data, metadata, pending, processing, dlq, job index, retention index, counters, lease
 -- ARGV: operation, payload JSON, now, data JSON(없으면 빈 문자열), error code, data TTL ms,
 --       metadata TTL ms, 최대 수동 재처리 횟수, Lease 소유자 ID, 재처리 가능 여부('true' 또는 'false')
@@ -28,9 +28,9 @@ end
 if op == 'START' or op == 'SUCCESS' or op == 'FAIL' or op == 'RECOVER' then
     check(KEYS[3], 'list')
     check(KEYS[4], 'list')
-    -- 락이 다른 인스턴스로 넘어간 경우 지연된 요청을 차단한다.
+    -- Lease가 다른 인스턴스로 넘어간 경우 지연된 요청을 차단한다.
     if redis.call('GET', KEYS[9]) ~= ARGV[9] then
-        -- 소유권 상실 직후 꺼낸 작업이 아직 미복구 상태라면 Pending 앞으로 되돌린다.
+        -- Lease를 잃은 직후 꺼낸 작업이 아직 미복구 상태라면 Pending 앞으로 되돌린다.
         if op == 'START' and state == 'PENDING' and redis.call('LPOS', KEYS[4], payload) then
             redis.call('RPUSH', KEYS[3], payload)
             redis.call('LREM', KEYS[4], 1, payload)

@@ -16,7 +16,7 @@ public class QueuePolicy {
     private Duration stuckThreshold = Duration.ofMinutes(5);
     private Duration alertCooldown = Duration.ofMinutes(5);
     private int maxAttempts = 3;
-    /** 강제 종료된 인스턴스의 소유권 락 만료 시간 (활성 인스턴스는 이 시간의 1/3 간격으로 갱신). */
+    /** 강제 종료된 인스턴스의 Lease 만료 시간 (활성 인스턴스는 이 시간의 1/3 간격으로 갱신). */
     private Duration leaseTtl = Duration.ofSeconds(15);
 
     @PostConstruct

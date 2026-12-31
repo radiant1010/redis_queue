@@ -40,7 +40,7 @@ import java.util.function.Function;
 import static org.assertj.core.api.Assertions.assertThat;
 import static org.awaitility.Awaitility.await;
 
-/** Failure scenarios that need a killed process, an unreachable Redis or two application instances. */
+/** 프로세스 강제 종료, Redis 연결 단절, 인스턴스 2대 동시 실행이 필요한 장애 시나리오. */
 @Testcontainers
 class QueueReliabilityIntegrationTest {
     private static final QueueType QUEUE = QueueType.USER;
@@ -98,7 +98,7 @@ class QueueReliabilityIntegrationTest {
         var docker = REDIS.getDockerClient();
         docker.pauseContainerCmd(REDIS.getContainerId()).exec();
         try {
-            // The poll blocks for 5 seconds and the client gives up after 6.
+            // 작업 대기는 최대 5초이고 클라이언트 제한 시간은 6초다.
             await().atMost(WAIT).until(() -> !app.consumer.getState().equals("RUNNING"));
         } finally {
             docker.unpauseContainerCmd(REDIS.getContainerId()).exec();
@@ -139,7 +139,7 @@ class QueueReliabilityIntegrationTest {
         assertThat(entered.await(10, TimeUnit.SECONDS)).isTrue();
 
         Instance newApp = new Instance().start(id -> events.add("new:" + id));
-        Thread.sleep(2000); // The lease TTL in this test is 1 second, so it must have been renewed.
+        Thread.sleep(2000); // 이 테스트의 Lease TTL은 1초이므로 그동안 갱신돼야 한다.
         assertThat(events).containsExactly("old:running");
         assertThat(newApp.consumer.getState()).isEqualTo("STANDBY");
 
@@ -162,7 +162,7 @@ class QueueReliabilityIntegrationTest {
         Instance oldApp = new Instance().start(id -> { oldEntered.countDown(); return awaitLatch(oldRelease); });
         enqueue("job");
         assertThat(oldEntered.await(10, TimeUnit.SECONDS)).isTrue();
-        // Same effect as an instance that was frozen for longer than the lease TTL.
+        // 인스턴스가 Lease TTL보다 오래 멈췄던 상황을 재현한다.
         observer.redis.opsForValue().set(LEASE_KEY, "someone-else", Duration.ofMillis(500));
         Instance newApp = new Instance().start(id -> { newEntered.countDown(); return awaitLatch(newRelease); });
         assertThat(newEntered.await(10, TimeUnit.SECONDS)).isTrue();
@@ -189,7 +189,7 @@ class QueueReliabilityIntegrationTest {
         });
         enqueue("running", "stranded");
         assertThat(entered.await(10, TimeUnit.SECONDS)).isTrue();
-        // Redis moved the job but the reply was lost with the connection.
+        // Redis는 작업을 옮겼지만 연결이 끊겨 응답을 받지 못한 상황을 재현한다.
         observer.redis.opsForList().rightPopAndLeftPush(QUEUE.getPendingKey(), QUEUE.getProcessingKey());
         release.countDown();
         await().atMost(WAIT).untilAsserted(() -> assertThat(status("stranded")).isEqualTo("SUCCEEDED"));
@@ -219,7 +219,7 @@ class QueueReliabilityIntegrationTest {
         }
     }
 
-    /** Runs the real application with its default database URL, relative to the given directory. */
+    /** 지정한 디렉터리에서 기본 DB 경로를 사용하는 실제 앱을 실행한다. */
     private Process startApplication(Path directory) throws Exception {
         ProcessBuilder builder = new ProcessBuilder(Path.of(System.getProperty("java.home"), "bin", "java").toString(),
                 DemoApplication.class.getName(), "--spring.profiles.active=database",
@@ -240,11 +240,11 @@ class QueueReliabilityIntegrationTest {
                 return Integer.parseInt(observer.provider.counters().getOrDefault("succeeded", "0")) >= count;
             });
         } finally {
-            process.destroyForcibly().waitFor(); // No shutdown hooks run, as with kill -9.
+            process.destroyForcibly().waitFor(); // kill -9처럼 shutdown hook을 실행하지 않는다.
         }
     }
 
-    /** One application instance: its own Redis connections, lease owner and consumer thread. */
+    /** Redis 연결, Lease 소유자 ID, Consumer 스레드를 따로 갖는 앱 인스턴스 하나. */
     private class Instance {
         final LettuceConnectionFactory factory = new LettuceConnectionFactory(
                 new RedisStandaloneConfiguration(REDIS.getHost(), REDIS.getMappedPort(6379)),
